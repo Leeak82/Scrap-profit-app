@@ -1,6 +1,12 @@
 # Storage Unit Value Scanner
 
-A phone-friendly no-key resale assistant for storage unit finds. It helps you identify an item, check resale sources, estimate a fast-sale price, save inventory, and generate a marketplace listing.
+A phone-friendly resale assistant for storage unit finds. It helps identify items, research current asking prices, calculate estimates from verified comps, calculate scrap value from user-supplied yard rates, save inventory, and generate marketplace listings.
+
+## Live app
+
+https://scrap-profit-app.onrender.com
+
+The Render deployment serves both the PWA frontend and its optional live-search backend from one URL. If no search-provider keys are configured, the app fails transparently and remains usable with manual comps and research links.
 
 ## What it does
 
