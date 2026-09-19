@@ -34,13 +34,23 @@ function median(numbers) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+function quantile(sorted, q) {
+  if (!sorted.length) return 0;
+  const pos = (sorted.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  return sorted[base + 1] !== undefined
+    ? sorted[base] + rest * (sorted[base + 1] - sorted[base])
+    : sorted[base];
+}
+
 function priceStats(items) {
   const prices = items.map(x => cleanPrice(x.price)).filter(x => x > 0).sort((a, b) => a - b);
   if (!prices.length) return { low: 0, median: 0, high: 0, average: 0 };
   return {
-    low: prices[0],
+    low: quantile(prices, 0.2),
     median: median(prices),
-    high: prices[prices.length - 1],
+    high: quantile(prices, 0.8),
     average: prices.reduce((a, b) => a + b, 0) / prices.length
   };
 }

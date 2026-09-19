@@ -11,9 +11,9 @@
 <body>
   <header class="hero">
     <div>
-      <p class="eyebrow">Storage Unit Profit Tool • v4 live-ready</p>
+      <p class="eyebrow">Storage Unit Profit Tool • verified-input pricing</p>
       <h1>Value Scanner</h1>
-      <p class="sub">Live-ready resale helper: photo preview, item identification workflow, eBay active listing compare via backend, pricing math, inventory, and listing post.</p>
+      <p class="sub">Resale helper with photo workflow, optional live asking-price research, verified manual comps, scrap-rate math, inventory, and listing posts.</p>
     </div>
     <button id="installBtn" class="ghost hidden">Install App</button>
   </header>
@@ -41,7 +41,7 @@
         <input id="apiBase" placeholder="Example: https://your-value-scanner-api.onrender.com" />
         <button class="blue" onclick="saveApiBase()">Save API URL</button>
         <button class="green" onclick="liveCompare()">Live Compare Current Listings</button>
-        <p class="tiny">GitHub Pages hosts the app only. Live results require the included backend deployed with eBay API credentials.</p>
+        <p class="tiny">On Render, the app uses its own backend automatically. Live compare only works when a real search provider is configured; otherwise use the research links and enter verified comps manually.</p>
       </details>
 
       <label>Category</label>
@@ -105,6 +105,17 @@
             <input id="weight" type="number" value="1" min="0" step="0.1" />
           </div>
         </div>
+        <div class="grid two">
+          <div>
+            <label>Current yard low rate ($/lb)</label>
+            <input id="scrapLowRate" type="number" min="0" step="0.01" placeholder="Enter current local rate" />
+          </div>
+          <div>
+            <label>Current yard high rate ($/lb)</label>
+            <input id="scrapHighRate" type="number" min="0" step="0.01" placeholder="Enter current local rate" />
+          </div>
+        </div>
+        <p class="tiny">No scrap price is assumed to be current. Enter rates from the yard you plan to use.</p>
       </details>
 
       <button class="green" onclick="analyze()">Analyze Value</button>
@@ -138,7 +149,7 @@
   </main>
 
   <footer>
-    Built for fast storage-unit triage. Live compare requires backend credentials.
+    Built for fast storage-unit triage. Asking prices and scoring are estimates; verify comps and local scrap rates before selling.
   </footer>
 
   <script src="app.js?v=4"></script>

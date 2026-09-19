@@ -3,14 +3,6 @@ let currentItem = null;
 let deferredPrompt = null;
 let selectedPhotoName = '';
 
-const scrapRanges = {
-  copper: [2.8, 4.2],
-  brass: [1.5, 2.5],
-  aluminum: [0.3, 0.8],
-  lead: [0.3, 0.7],
-  steel: [0.03, 0.12]
-};
-
 const categoryTips = {
   general: ['Check current listings and sold-looking comps', 'Bundle low-value items', 'Clean before photos'],
   tools: ['Brand matters: Snap-on, Matco, Milwaukee, DeWalt, Makita', 'Sets sell better than singles', 'Show model numbers'],
@@ -30,18 +22,23 @@ function safeQuery() {
   return encodeURIComponent(els('itemName').value.trim() || 'storage unit find');
 }
 
-function saveApiBase() {
-  const raw = els('apiBase').value.trim().replace(/\/$/, '');
+function defaultApiBase() {
+  return location.hostname.endsWith('.onrender.com') ? location.origin : '';
+}
+
+function saveApiBase(silent = false) {
+  const raw = els('apiBase').value.trim().replace(/\/$/, '') || defaultApiBase();
   if (!raw) {
-    alert('Paste your backend API URL first.');
-    return;
+    if (!silent) alert('Paste your backend API URL first.');
+    return '';
   }
   localStorage.setItem('valueScannerApiBase', raw);
-  alert('API URL saved.');
+  if (!silent) alert('API URL saved.');
+  return raw;
 }
 
 function loadApiBase() {
-  const saved = localStorage.getItem('valueScannerApiBase') || '';
+  const saved = localStorage.getItem('valueScannerApiBase') || defaultApiBase();
   if (els('apiBase')) els('apiBase').value = saved;
 }
 
@@ -108,7 +105,7 @@ function buildLinks() {
 
 async function liveCompare() {
   const item = els('itemName').value.trim();
-  const apiBase = (els('apiBase').value.trim() || localStorage.getItem('valueScannerApiBase') || '').replace(/\/$/, '');
+  const apiBase = (els('apiBase').value.trim() || localStorage.getItem('valueScannerApiBase') || defaultApiBase()).replace(/\/$/, '');
   if (!item) {
     els('liveResults').innerHTML = '<div class="action warningBox"><b>Enter an item name first.</b></div>';
     return;
@@ -117,8 +114,8 @@ async function liveCompare() {
     els('liveResults').innerHTML = '<div class="action warningBox"><b>Backend not connected.</b><br>Paste your deployed API URL above. GitHub Pages alone cannot fetch live marketplace data.</div>';
     return;
   }
-  saveApiBase();
-  els('liveResults').innerHTML = '<div class="action">Searching live listings...</div>';
+  saveApiBase(true);
+  els('liveResults').innerHTML = '<div class="action">Searching configured live sources...</div>';
   try {
     const res = await fetch(`${apiBase}/api/compare?q=${encodeURIComponent(item)}&limit=20`);
     const data = await res.json();
@@ -131,8 +128,9 @@ async function liveCompare() {
     els('highComp').value = Math.round(data.priceStats.high || 0);
     els('liveResults').innerHTML = `
       <div class="action">
-        <b>Live current listing summary</b><br>
-        Low: ${money(data.priceStats.low)} • Median: ${money(data.priceStats.median)} • High: ${money(data.priceStats.high)} • Results: ${data.items.length}
+        <b>Observed current asking-price summary</b><br>
+        Low band: ${money(data.priceStats.low)} • Median: ${money(data.priceStats.median)} • High band: ${money(data.priceStats.high)} • Results: ${data.items.length}<br>
+        <small>These are asking/search prices, not guaranteed sold comps. Verify relevant listings before using them.</small>
       </div>
       ${data.items.slice(0, 8).map(item => `
         <a class="resultItem" href="${item.url}" target="_blank" rel="noopener">
@@ -147,12 +145,23 @@ async function liveCompare() {
 
 function calcScrap() {
   const metal = els('metal').value;
-  const weight = Number(els('weight').value || 0);
-  const [low, high] = scrapRanges[metal];
-  return { low: low * weight, high: high * weight, avg: ((low + high) / 2) * weight, metal, weight };
+  const weight = Math.max(0, Number(els('weight').value || 0));
+  let lowRate = Math.max(0, Number(els('scrapLowRate').value || 0));
+  let highRate = Math.max(0, Number(els('scrapHighRate').value || 0));
+  if (lowRate > highRate) [lowRate, highRate] = [highRate, lowRate];
+  return {
+    low: lowRate * weight,
+    high: highRate * weight,
+    avg: ((lowRate + highRate) / 2) * weight,
+    metal,
+    weight,
+    lowRate,
+    highRate,
+    hasRates: lowRate > 0 || highRate > 0
+  };
 }
 
-function profitScore(avg, fastPrice, category) {
+function listingPriorityScore(avg, fastPrice, category) {
   let score = Math.round(Math.min(100, Math.max(5, fastPrice * 1.4)));
   if (category === 'collectibles' || category === 'jewelry' || category === 'tools') score += 8;
   if (avg < 20) score -= 18;
@@ -184,6 +193,12 @@ function analyze() {
 
   if (category === 'scrap' && (!low || !high)) {
     const scrap = calcScrap();
+    if (!scrap.hasRates) {
+      currentItem = null;
+      els('result').innerHTML = '<h2>2. Result</h2><div class="action warningBox"><b>Current yard rates required.</b><br>Enter the actual low/high price per pound from the scrap yard you plan to use. The app will not invent a current metal price.</div>';
+      buildLinks();
+      return;
+    }
     low = scrap.low;
     high = scrap.high;
   }
@@ -211,7 +226,7 @@ function analyze() {
   const fastPrice = Math.max(1, Math.round(fairPrice * urgency));
   const floorPrice = Math.max(1, Math.round(low * condition * 0.8));
   const holdPrice = Math.max(fastPrice, Math.round(high * condition));
-  const score = profitScore(rawAvg, fastPrice, category);
+  const score = listingPriorityScore(rawAvg, fastPrice, category);
   const scoreClass = score >= 75 ? 'good' : score >= 45 ? 'ok' : 'bad';
   const tips = categoryTips[category] || categoryTips.general;
   const post = listingText(item, category, fastPrice, fairPrice);
@@ -226,7 +241,7 @@ function analyze() {
       <span class="pill">Hold-out: $${holdPrice}</span>
       <span class="pill">Comps: $${Math.round(low)} - $${Math.round(high)}</span>
     </div>
-    <div class="action"><div class="score ${scoreClass}">Profit Score: ${score}/100</div><p>${recommendation(score, fastPrice, category)}</p></div>
+    <div class="action"><div class="score ${scoreClass}">Listing Priority: ${score}/100</div><p>${recommendation(score, fastPrice, category)}</p><small>Priority is a resale-workflow heuristic, not a measured profit percentage or guarantee.</small></div>
     <div class="action"><b>What makes it better:</b><p>${tips.map(t => `• ${t}`).join('<br>')}</p></div>
     <div class="action"><b>Marketplace post</b><div class="copyBox" id="postText">${post}</div><button onclick="copyPost()">Copy Post</button></div>`;
   buildLinks();
@@ -256,7 +271,7 @@ function renderInventory() {
   const inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
   const totalFast = inv.reduce((sum, x) => sum + Number(x.fastPrice || 0), 0);
   const totalHold = inv.reduce((sum, x) => sum + Number(x.holdPrice || 0), 0);
-  els('inventory').innerHTML = `<div class="action"><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> $${totalFast}<br><b>Hold-out total:</b> $${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list $${x.fastPrice} • score ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}<br><small>${x.created}</small></div>`).join('')}`;
+  els('inventory').innerHTML = `<div class="action"><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> $${totalFast}<br><b>Hold-out total:</b> $${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list $${x.fastPrice} • priority ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}<br><small>${x.created}</small></div>`).join('')}`;
 }
 
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; els('installBtn').classList.remove('hidden'); });

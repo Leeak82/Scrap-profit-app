@@ -9,7 +9,7 @@ A phone-friendly no-key resale assistant for storage unit finds. It helps you id
 - Calculates floor price, fair price, fast-sale price, and hold-out price from realistic comps.
 - Saves inventory in browser local storage.
 - Generates a copy-ready Marketplace/Craigslist style post.
-- Includes optional scrap metal calculator.
+- Includes an optional scrap metal calculator that requires the user to enter current local yard rates; it does not assume a live metal price.
 - Works as a static web app and installable PWA.
 
 ## How to run in Termux
@@ -41,7 +41,7 @@ termux-open ~/storage/downloads/ValueScanner/index.html
 
 ## Pricing logic
 
-The app does not pretend to know exact live prices without verification. It uses your low/high comp inputs, condition, and urgency to calculate a realistic resale range.
+The app does not pretend to know exact live prices without verification. It uses your low/high comp inputs, condition, and urgency to calculate a resale estimate. Live search results are asking/search prices and must be checked for relevance. Scrap calculations require current yard rates entered by the user.
 
 - Floor price: lowest safe quick-sale number.
 - Fast-sale price: good listing price when you want it gone quickly.
