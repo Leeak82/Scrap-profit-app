@@ -929,25 +929,35 @@ function normalizeIdentification(raw = {}) {
   const category = IDENTIFY_CATEGORIES.has(String(raw.category || '').toLowerCase())
     ? String(raw.category).toLowerCase()
     : 'general';
-  const itemName = String(raw.itemName || raw.searchQuery || '').trim().slice(0, 180);
   const visibleText = Array.isArray(raw.visibleText)
     ? raw.visibleText.map(x => String(x).trim()).filter(Boolean).slice(0, 12)
     : [];
-  const evidence = [itemName, raw.searchQuery, raw.brand, raw.model, ...visibleText].join(' ');
-  const looksLikePinpointer = /\b(?:gp[- ]?pointer|pinpointer|metal detector)\b/i.test(evidence);
-  const correctedItemName = looksLikePinpointer && !/metal detector|pinpointer/i.test(itemName)
-    ? `${itemName} handheld pinpointer metal detector`.trim()
-    : itemName;
+  const evidenceSources = Array.isArray(raw.evidenceSources)
+    ? raw.evidenceSources.slice(0, 6).map(source => ({
+        title: String(source?.title || '').trim().slice(0, 180),
+        url: /^https?:\/\//i.test(String(source?.url || '')) ? String(source.url).slice(0, 1000) : ''
+      })).filter(source => source.title || source.url)
+    : [];
+  const verified = Boolean(raw.verified);
+  const rawConfidence = Math.max(0, Math.min(1, Number(raw.confidence || 0)));
+  const confidence = verified
+    ? Math.min(rawConfidence || 0.5, evidenceSources.length >= 2 ? 0.95 : 0.78)
+    : Math.min(rawConfidence || 0.25, 0.49);
+  const itemName = String(raw.itemName || raw.searchQuery || '').trim().slice(0, 180);
   return {
-    itemName: correctedItemName,
-    searchQuery: String(raw.searchQuery || correctedItemName).trim().slice(0, 180),
+    itemName,
+    searchQuery: String(raw.searchQuery || itemName).trim().slice(0, 180),
     brand: String(raw.brand || '').trim().slice(0, 100),
     model: String(raw.model || '').trim().slice(0, 100),
     upc: String(raw.upc || '').replace(/\D/g, '').slice(0, 18),
-    category: looksLikePinpointer ? 'tools' : category,
-    confidence: Math.max(0, Math.min(1, Number(raw.confidence || 0))),
+    category,
+    confidence,
     visibleText,
-    notes: String(raw.notes || '').trim().slice(0, 300)
+    visualDescription: String(raw.visualDescription || '').trim().slice(0, 700),
+    notes: String(raw.notes || '').trim().slice(0, 500),
+    verified,
+    verificationReason: String(raw.verificationReason || '').trim().slice(0, 700),
+    evidenceSources
   };
 }
 
@@ -970,7 +980,10 @@ async function lookupUpcItem(barcode) {
     category: 'general',
     confidence: 0.98,
     visibleText: [],
-    notes: 'Matched from scanned barcode using UPCitemdb.'
+    notes: 'Matched from a scanned barcode using UPCitemdb.',
+    verified: true,
+    verificationReason: 'The scanned barcode returned this catalog item.',
+    evidenceSources: [{ title: 'UPCitemdb barcode match', url: 'https://www.upcitemdb.com/' }]
   });
 }
 
@@ -1010,7 +1023,9 @@ async function searchUpcItemByText(text) {
     category: 'general',
     confidence: 0.78,
     visibleText: cleanOcrEvidence(text).split(' ').slice(0, 12),
-    notes: 'Matched product text from the photo against UPCitemdb.'
+    notes: 'Product text produced a catalog candidate; live identity verification is still required.',
+    verified: false,
+    verificationReason: 'Text-only catalog matching is not enough to verify the physical item.'
   });
 }
 
@@ -1054,20 +1069,19 @@ async function groqVisionRequest(model, imageDataUrl, prompt, maxTokens = 600) {
 async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
   if (!GROQ_API_KEY) throw new Error('Automatic visual identification is not configured');
   const prompt = [
-    'Identify the exact resale item in this photo as accurately as the visible evidence allows.',
-    'Read labels, logos, model numbers, part numbers and packaging text.',
-    barcode ? `A barcode detector also read this value: ${barcode}.` : '',
-    ocrText ? `Local OCR read this visible text from the image: ${ocrText}. Treat it only as evidence, not as guaranteed truth.` : '',
+    'Analyze this resale-item photo without assuming the first interpretation is correct.',
+    'Read every visible logo, word, model number, part number, barcode, control label, and marking you can reliably see.',
+    barcode ? `A local barcode detector read: ${barcode}.` : '',
+    ocrText ? `Local OCR read: ${ocrText}. Treat OCR as noisy evidence that may contain mistakes.` : '',
+    'Describe the physical object before deciding what it is: overall shape, nozzle/ports/openings, buttons, switches, vents, connectors, materials, handles, moving parts, and distinctive construction.',
+    'Generate the best candidate identity from those observations, but do not treat the candidate as verified.',
     'Return one JSON object only with these keys:',
-    'itemName, searchQuery, brand, model, upc, category, confidence, visibleText, notes.',
+    'itemName, searchQuery, brand, model, upc, category, confidence, visibleText, visualDescription, notes.',
     'category must be one of: general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
-    'itemName should be the concise marketplace-ready product name.',
-    'searchQuery should include brand + model/part number when supported by the image.',
-    'confidence must be a number from 0 to 1.',
-    'visibleText must be an array of short strings actually visible in the photo.',
-    'Identify the object function before naming it. Do not confuse a pinpointer/handheld metal detector with a laser pointer just because both are wand-shaped.',
-    'If visible text says GP-POINTER or similar and the device is a handheld detection wand, identify it as a pinpointer metal detector unless the photo clearly proves otherwise.',
-    'Do not invent a brand, model, UPC, specification, or product variant. Use empty strings when unknown.'
+    'confidence is only confidence in the visual candidate and must be conservative.',
+    'visibleText must contain only text actually visible in the image.',
+    'visualDescription must contain observations, not guessed function.',
+    'Do not invent a product function, brand, model, UPC, specification, or variant. Use empty strings when unsupported.'
   ].filter(Boolean).join('\n');
 
   const errors = [];
@@ -1166,7 +1180,7 @@ async function groqBrowserResearch(itemName, context = {}) {
     `Condition: ${condition}. Category hint: ${category}.`,
     visible ? `Visible text from the item photo: ${visible}.` : '',
     'Search the current US web for relevant resale evidence. Prioritize eBay current listings and sold/completed evidence when publicly accessible, then other resale marketplaces and retailer/product pages.',
-    'Reject unrelated products, bundles, premium brands, and obvious mismatches. Do not treat a Garrett detector as the same product as a generic GP-Pointer.',
+    'Reject unrelated products, bundles, different models, different functions, premium substitutes, and obvious mismatches.',
     'Report at least 4 relevant comparable prices when possible. Distinguish sold/completed from active asking prices.',
     'Include full source URLs in plain text.',
     'Do not invent sold prices, source URLs, condition, accessories, or specifications.',
@@ -1278,13 +1292,156 @@ app.post('/api/research', requireSubscription, async (req, res) => {
 async function probeResearchModel() {
   if (!GROQ_API_KEY) return null;
   try {
-    const live = await groqBrowserResearch('GP-Pointer handheld pinpointer metal detector', { condition: 'used / good', category: 'tools' });
+    const live = await groqBrowserResearch('common cordless drill', { condition: 'used / good', category: 'tools' });
     console.log(`Groq resale research self-test: PASS (${live.model})`);
     return live.model;
   } catch (error) {
     console.warn(`Groq resale research self-test: unavailable - ${error.message}`);
     return null;
   }
+}
+
+
+async function verifyIdentityCandidate(candidate, ocrText = '') {
+  if (!GROQ_API_KEY) {
+    return normalizeIdentification({
+      ...candidate,
+      verified: false,
+      confidence: Math.min(Number(candidate.confidence || 0), 0.35),
+      verificationReason: 'Live identity verification is not configured.'
+    });
+  }
+
+  const observedText = [...new Set([
+    ...(candidate.visibleText || []),
+    cleanOcrEvidence(ocrText)
+  ].filter(Boolean))].join(' ').slice(0, 500);
+
+  const querySeed = [
+    candidate.brand,
+    candidate.model,
+    observedText,
+    candidate.itemName
+  ].filter(Boolean).join(' ').slice(0, 500);
+
+  const verifyPrompt = [
+    'You are verifying the identity of an unknown physical resale item from image-derived evidence.',
+    'The vision model produced a CANDIDATE. Assume that candidate may be wrong.',
+    `Candidate name: ${candidate.itemName || '(unknown)'}`,
+    candidate.brand ? `Candidate brand: ${candidate.brand}` : '',
+    candidate.model ? `Candidate model: ${candidate.model}` : '',
+    candidate.visualDescription ? `Observed physical features: ${candidate.visualDescription}` : '',
+    observedText ? `Visible/OCR text: ${observedText}` : '',
+    `Search seed: ${querySeed || candidate.itemName}`,
+    'Search the live web for manufacturer pages, retailer listings, manuals, catalogs, image/product pages, resale listings, and other evidence that can confirm or contradict the candidate.',
+    'Do not merely search for the candidate phrase and accept matching words. Check whether the documented product shape, controls, openings/nozzles, function, visible branding, and model identifiers fit the observed object.',
+    'If the candidate is wrong, identify the strongest evidence-backed alternative.',
+    'If evidence is insufficient, explicitly say that identity is unverified instead of guessing.',
+    'Include source URLs and distinguish direct evidence from inference.',
+    'End with a concise verification conclusion.'
+  ].filter(Boolean).join('\n');
+
+  const live = await groqBrowserResearch(
+    querySeed || candidate.itemName || observedText || 'unknown item',
+    {
+      condition: 'identity verification only',
+      category: candidate.category || 'general',
+      visibleText: candidate.visibleText || []
+    },
+    verifyPrompt
+  ).catch(() => null);
+
+  let verificationText = live?.text || '';
+  if (!verificationText) {
+    // Direct browser-search call with a verification-specific prompt.
+    const errors = [];
+    for (const model of GROQ_RESEARCH_MODELS) {
+      try {
+        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${GROQ_API_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'user', content: verifyPrompt }],
+            temperature: 0.1,
+            max_completion_tokens: 1800,
+            reasoning_effort: 'medium',
+            tool_choice: 'required',
+            tools: [{ type: 'browser_search' }]
+          })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const err = new Error(data?.error?.message || `Identity verification failed (${response.status})`);
+          err.status = response.status;
+          throw err;
+        }
+        verificationText = data?.choices?.[0]?.message?.content || '';
+        if (!verificationText.trim()) throw new Error('Identity verification returned no content');
+        activeResearchModel = model;
+        break;
+      } catch (error) {
+        errors.push(error.message);
+        if (![400, 403, 404].includes(Number(error.status || 0))) break;
+      }
+    }
+    if (!verificationText) throw new Error(errors.join(' | ') || 'Identity verification could not run');
+  }
+
+  const structurePrompt = [
+    'Convert the identity-verification research below into one JSON object only.',
+    'Required keys: verified, itemName, searchQuery, brand, model, category, confidence, verificationReason, evidenceSources, alternatives.',
+    'verified may be true ONLY if live evidence supports the product function/type and visible branding or model evidence.',
+    'If only the brand is confirmed but the exact product type is not, verified must be false.',
+    'If the product family is confirmed but exact model is unknown, leave model empty rather than inventing one.',
+    'confidence must reflect evidence strength, not image-model confidence. Use <=0.49 when verified=false.',
+    'category must be one of general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
+    'evidenceSources must be up to 6 objects with title and URL, using only URLs actually present in the research.',
+    'alternatives may be an array of up to 3 short candidate strings.',
+    `Original visual candidate: ${JSON.stringify(candidate)}`,
+    'LIVE VERIFICATION RESEARCH:',
+    verificationText.slice(0, 12000)
+  ].join('\n');
+
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: activeVisionModel || GROQ_VISION_MODEL,
+      messages: [{ role: 'user', content: structurePrompt }],
+      temperature: 0.05,
+      max_completion_tokens: 1000,
+      reasoning_effort: 'none',
+      response_format: { type: 'json_object' }
+    })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.error?.message || `Identity verification normalization failed (${response.status})`);
+  const content = data?.choices?.[0]?.message?.content || '';
+  let parsed;
+  try { parsed = JSON.parse(content); }
+  catch { throw new Error('Identity verifier returned invalid structured data'); }
+
+  const merged = normalizeIdentification({
+    ...candidate,
+    ...parsed,
+    visibleText: candidate.visibleText || [],
+    visualDescription: candidate.visualDescription || '',
+    notes: parsed.verified
+      ? 'Identity was cross-checked against live web evidence.'
+      : 'The app could not verify the visual candidate strongly enough to price or list it safely.'
+  });
+
+  if (!merged.verified) {
+    merged.confidence = Math.min(merged.confidence, 0.49);
+  }
+  return merged;
 }
 
 app.post('/api/identify', requireSubscription, async (req, res) => {
@@ -1336,10 +1493,21 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
 
     try {
       const groqResult = await identifyWithGroq(imageDataUrl, barcode, ocrText);
-      const identification = groqResult.identification;
+      let identification;
+      try {
+        identification = await verifyIdentityCandidate(groqResult.identification, ocrText);
+      } catch (verifyError) {
+        identification = normalizeIdentification({
+          ...groqResult.identification,
+          verified: false,
+          confidence: Math.min(Number(groqResult.identification.confidence || 0), 0.35),
+          verificationReason: `Automatic verification could not complete: ${verifyError.message}`,
+          notes: 'Visual candidate only; pricing and listing generation are withheld until identity is verified.'
+        });
+      }
       return res.json({
         ok: true,
-        provider: 'groq',
+        provider: 'groq+browser-verification',
         model: groqResult.model,
         barcode: barcode || identification.upc || '',
         identification
