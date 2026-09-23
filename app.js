@@ -33,13 +33,49 @@ function saveApiBase(silent = false) {
     return '';
   }
   localStorage.setItem('valueScannerApiBase', raw);
-  if (!silent) alert('API URL saved.');
+  if (!silent) {
+    alert('API URL saved.');
+    checkBackend();
+  }
   return raw;
 }
 
 function loadApiBase() {
   const saved = localStorage.getItem('valueScannerApiBase') || defaultApiBase();
   if (els('apiBase')) els('apiBase').value = saved;
+}
+
+async function checkBackend() {
+  const status = els('backendStatus');
+  if (!status) return;
+
+  const apiBase = (els('apiBase').value.trim() || localStorage.getItem('valueScannerApiBase') || defaultApiBase()).replace(/\/$/, '');
+  if (!apiBase) {
+    status.className = 'action warningBox';
+    status.innerHTML = '<b>Backend:</b> not connected.';
+    return;
+  }
+
+  status.className = 'action';
+  status.innerHTML = '<b>Backend:</b> checking...';
+
+  try {
+    const res = await fetch(`${apiBase}/health`, { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Health check failed');
+
+    const providers = Object.entries(data.providers || {}).filter(([, enabled]) => enabled).map(([name]) => name);
+    if (data.liveSearchReady) {
+      status.className = 'action';
+      status.innerHTML = `<b>Backend:</b> online • v${data.version || '?'}<br><b>Live search:</b> ready • ${providers.join(', ')}`;
+    } else {
+      status.className = 'action warningBox';
+      status.innerHTML = `<b>Backend:</b> online • v${data.version || '?'}<br><b>Live search:</b> no provider configured on this deployment.`;
+    }
+  } catch (error) {
+    status.className = 'action warningBox';
+    status.innerHTML = `<b>Backend:</b> unreachable<br><small>${error.message}</small>`;
+  }
 }
 
 function openTool(type) {
@@ -282,3 +318,4 @@ els('photoInput').addEventListener('change', handlePhoto);
 loadApiBase();
 buildLinks();
 renderInventory();
+checkBackend();
