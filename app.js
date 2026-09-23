@@ -224,7 +224,6 @@ function openTool(type) {
 
   const q = safeQuery();
   const resolvedType = type === 'ebayImage' ? 'ebaySold' : type;
-  if (resolvedType === 'ebaySold') window.scrapAnalytics?.track('ebay_sold_opened');
   const queryRequired = new Set([
     'ebaySold', 'ebayActive', 'googleShopping', 'amazon',
     'facebook', 'offerup', 'worthpoint', 'images', 'parts'
@@ -235,6 +234,7 @@ function openTool(type) {
     return;
   }
 
+  if (resolvedType === 'ebaySold') window.scrapAnalytics?.track('ebay_sold_opened');
   const urls = {
     ebaySold: `https://www.ebay.com/sch/i.html?_nkw=${q}&LH_Sold=1&LH_Complete=1`,
     ebayActive: `https://www.ebay.com/sch/i.html?_nkw=${q}`,
