@@ -1207,12 +1207,160 @@ async function bingRssSearch(query, limit = 10) {
   return items;
 }
 
+function searchWords(value = '') {
+  const stop = new Set([
+    'the','and','for','with','from','this','that','used','new','good','item','product',
+    'scale','camo','black','white','green','red','blue','handheld','wireless','electric',
+    'brand','model','general','resale','vintage'
+  ]);
+  return [...new Set(String(value).toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .filter(word => word.length >= 3 && !stop.has(word)))];
+}
+
+function extractDollarPrices(value = '') {
+  const text = String(value);
+  const prices = [];
+  const patterns = [
+    /\$\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/g,
+    /(?:usd|us\$)\s*([0-9]{1,6}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/gi
+  ];
+  for (const re of patterns) {
+    for (const match of text.matchAll(re)) {
+      const value = Number(String(match[1]).replace(/,/g, ''));
+      if (Number.isFinite(value) && value >= 2 && value <= 100000) prices.push(value);
+    }
+  }
+  return prices;
+}
+
+function sourceDomain(url = '') {
+  try { return new URL(url).hostname.replace(/^www\./, '').toLowerCase(); }
+  catch { return ''; }
+}
+
+function deterministicIdentityVerification(candidate, items = []) {
+  const itemTokens = searchWords(candidate.itemName || candidate.searchQuery);
+  const brandTokens = searchWords(candidate.brand);
+  const modelTokens = searchWords(candidate.model);
+  const required = [...new Set([...brandTokens, ...modelTokens, ...itemTokens])].slice(0, 10);
+  const evidence = [];
+  const supportingDomains = new Set();
+
+  for (const item of items) {
+    const haystack = `${item.title || ''} ${item.description || ''}`.toLowerCase();
+    const matched = required.filter(token => haystack.includes(token));
+    const brandMatch = !brandTokens.length || brandTokens.every(token => haystack.includes(token));
+    const modelMatch = !modelTokens.length || modelTokens.every(token => haystack.includes(token));
+    const itemCoverage = itemTokens.length ? matched.filter(token => itemTokens.includes(token)).length / itemTokens.length : 0;
+    const strong = (brandTokens.length && modelTokens.length && brandMatch && modelMatch)
+      || (brandMatch && itemCoverage >= 0.6 && matched.length >= 2)
+      || (!brandTokens.length && itemCoverage >= 0.75 && matched.length >= 2);
+
+    if (strong) {
+      const domain = sourceDomain(item.url);
+      if (domain) supportingDomains.add(domain);
+      evidence.push({ title: item.title || domain || 'Search result', url: item.url || '' });
+    }
+  }
+
+  const verified = supportingDomains.size >= 2 || (
+    supportingDomains.size >= 1 &&
+    brandTokens.length > 0 &&
+    modelTokens.length > 0 &&
+    evidence.length >= 1
+  );
+
+  const confidence = verified
+    ? Math.min(0.9, 0.66 + supportingDomains.size * 0.08 + (modelTokens.length ? 0.08 : 0))
+    : 0;
+
+  return normalizeIdentification({
+    ...candidate,
+    verified,
+    confidence,
+    verificationReason: verified
+      ? `Matched the candidate against ${supportingDomains.size} independent live web source${supportingDomains.size === 1 ? '' : 's'}.`
+      : 'The photo produced a plausible candidate, but live web evidence was not strong enough to verify it.',
+    evidenceSources: evidence.slice(0, 6),
+    notes: verified
+      ? 'Identity verified from live search-result evidence without using a second AI model.'
+      : 'Candidate kept editable; pricing can still be run manually from the current item name.'
+  });
+}
+
+function deterministicResaleResearch(itemName, context = {}, items = []) {
+  const tokens = searchWords(itemName);
+  const relevant = items.filter(item => {
+    const haystack = `${item.title || ''} ${item.description || ''}`.toLowerCase();
+    if (!tokens.length) return true;
+    const matches = tokens.filter(token => haystack.includes(token)).length;
+    return matches >= Math.max(1, Math.ceil(tokens.length * 0.5));
+  });
+
+  const priced = [];
+  for (const item of relevant) {
+    const prices = extractDollarPrices(`${item.title || ''} ${item.description || ''}`);
+    for (const price of prices) {
+      priced.push({
+        price,
+        title: clampText(item.title || 'Search result', 180),
+        url: /^https?:\/\//i.test(String(item.url || '')) ? item.url : '',
+        status: /sold|completed/i.test(`${item.title} ${item.description}`) ? 'sold/completed evidence' : 'current/search evidence'
+      });
+    }
+  }
+
+  const uniquePrices = [...new Set(priced.map(x => x.price))].sort((a,b) => a-b);
+  const values = uniquePrices.slice(0, 20);
+  let low = 0, high = 0, median = 0;
+  if (values.length) {
+    const trimmed = values.length >= 5 ? values.slice(1, -1) : values;
+    low = trimmed[0] || values[0];
+    high = trimmed[trimmed.length - 1] || values[values.length - 1];
+    const mid = Math.floor(trimmed.length / 2);
+    median = trimmed.length % 2 ? trimmed[mid] : Math.round((trimmed[mid - 1] + trimmed[mid]) / 2);
+  }
+
+  const condition = clampText(context.condition || 'Good', 60);
+  const suggested = median ? Math.max(1, Math.round(median * 0.95)) : 0;
+  const quick = low ? Math.max(1, Math.round(low * 0.9)) : 0;
+  const sourceRows = relevant.slice(0, 8).map(item => {
+    const itemPrices = extractDollarPrices(`${item.title || ''} ${item.description || ''}`);
+    return {
+      title: clampText(item.title || 'Search result', 180),
+      url: /^https?:\/\//i.test(String(item.url || '')) ? item.url : '',
+      price: itemPrices[0] || 0,
+      status: /sold|completed/i.test(`${item.title} ${item.description}`) ? 'sold/completed evidence' : 'current/search evidence'
+    };
+  });
+
+  return normalizeResearch({
+    canonicalName: itemName,
+    low,
+    high,
+    median,
+    suggestedListPrice: suggested,
+    quickSalePrice: quick,
+    confidence: values.length >= 4 ? 0.72 : values.length >= 2 ? 0.55 : 0.3,
+    basis: values.length
+      ? `Fallback search found ${values.length} usable price point${values.length === 1 ? '' : 's'} in live search snippets. These are not guaranteed sold comps unless the source explicitly says sold/completed.`
+      : 'Fallback search found relevant live sources but no trustworthy dollar prices in the snippets. Open the evidence links or retry with a more specific item name.',
+    title: clampText(itemName, 80),
+    description: `${itemName}. Condition: ${condition}. See photos for actual condition and included accessories. Local pickup preferred.`,
+    category: context.category || 'general',
+    sources: sourceRows
+  });
+}
+
 async function bingFallbackResearch(itemName, context = {}, originalPrompt = '') {
   const cleanName = clampText(itemName, 220);
   const queries = [
     cleanName,
     `"${cleanName}" price`,
-    `"${cleanName}" ebay OR mercari OR marketplace`
+    `"${cleanName}" ebay OR mercari OR marketplace`,
+    `"${cleanName}" sold OR completed`
   ];
 
   const settled = await Promise.allSettled(queries.map(query => bingRssSearch(query, 10)));
@@ -1225,9 +1373,9 @@ async function bingFallbackResearch(itemName, context = {}, originalPrompt = '')
       if (!key || seen.has(key)) continue;
       seen.add(key);
       merged.push(item);
-      if (merged.length >= 18) break;
+      if (merged.length >= 24) break;
     }
-    if (merged.length >= 18) break;
+    if (merged.length >= 24) break;
   }
 
   if (!merged.length) throw new Error('Fallback web search returned no results');
@@ -1236,36 +1384,7 @@ async function bingFallbackResearch(itemName, context = {}, originalPrompt = '')
     `[${index + 1}] ${item.title}\nURL: ${item.url}\nSnippet: ${item.description}`
   ).join('\n\n');
 
-  const prompt = [
-    'Use ONLY the live Bing search evidence below. Do not claim access to any page or price that is not present in this evidence.',
-    'Treat snippets as leads, not guaranteed facts. Cross-check matching brand/model/function across multiple results when possible.',
-    originalPrompt || `Research the current resale market for "${cleanName}".`,
-    'If exact sold prices are unavailable, clearly distinguish current asking/search evidence from sold evidence.',
-    'Preserve useful source URLs exactly as supplied.',
-    'LIVE BING SEARCH EVIDENCE:',
-    evidence
-  ].join('\n\n');
-
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${GROQ_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      model: activeVisionModel || GROQ_VISION_MODEL,
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0.1,
-      max_completion_tokens: 1600,
-      reasoning_effort: 'low'
-    })
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.error?.message || `Fallback evidence analysis failed (${response.status})`);
-  const text = data?.choices?.[0]?.message?.content || '';
-  if (!text.trim()) throw new Error('Fallback evidence analysis returned no content');
-
-  return { text, model: `bing-rss+${activeVisionModel || GROQ_VISION_MODEL}`, fallback: true };
+  return { text: evidence, items: merged, model: 'bing-rss', fallback: true };
 }
 
 async function groqBrowserResearch(itemName, context = {}, customPrompt = '') {
@@ -1380,16 +1499,18 @@ app.post('/api/research', requireSubscription, async (req, res) => {
       visibleText: Array.isArray(req.body?.visibleText) ? req.body.visibleText.slice(0, 12) : []
     };
     const live = await groqBrowserResearch(itemName, context);
-    const research = await structureResaleResearch(itemName, live.text, context);
+    const research = live.fallback
+      ? deterministicResaleResearch(itemName, context, live.items || [])
+      : await structureResaleResearch(itemName, live.text, context);
     return res.json({
       ok: true,
-      provider: live.fallback ? 'bing-rss+qwen' : 'groq-browser-search',
+      provider: live.fallback ? 'bing-rss-direct' : 'groq-browser-search',
       researchModel: live.model,
       research,
       researchText: live.text.slice(0, 12000)
     });
   } catch (error) {
-    return res.status(502).json({ ok: false, error: error.message });
+    return res.status(502).json({ ok: false, error: 'Current web research is temporarily unavailable. Retry shortly or use a more specific item name.' });
   }
 });
 
@@ -1454,6 +1575,10 @@ async function verifyIdentityCandidate(candidate, ocrText = '') {
     },
     verifyPrompt
   ).catch(() => null);
+
+  if (live?.fallback) {
+    return deterministicIdentityVerification(candidate, live.items || []);
+  }
 
   let verificationText = live?.text || '';
   if (!verificationText) {
@@ -1607,7 +1732,7 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
           ...groqResult.identification,
           verified: false,
           confidence: Math.min(Number(groqResult.identification.confidence || 0), 0.35),
-          verificationReason: `Automatic verification could not complete: ${verifyError.message}`,
+          verificationReason: 'Automatic verification was temporarily unavailable. The visual candidate is shown for review.',
           notes: 'Visual candidate only; pricing and listing generation are withheld until identity is verified.'
         });
       }
