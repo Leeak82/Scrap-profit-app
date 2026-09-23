@@ -7,7 +7,7 @@ import path from 'path';
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-const APP_VERSION = '6.1.0';
+const APP_VERSION = '6.2.0';
 const RUN_PROVIDER_SELF_TEST = String(process.env.RUN_PROVIDER_SELF_TEST || '').toLowerCase() === 'true';
 const ROOT_DIR = process.cwd();
 
@@ -20,6 +20,10 @@ const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || STRIPE_SECRET_KEY
 const stripeConfigured = Boolean(STRIPE_SECRET_KEY);
 const stripeMode = STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : STRIPE_SECRET_KEY.startsWith('sk_test_') ? 'test' : 'unknown';
 const STRIPE_CURRENCY = String(process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
+
+const SUPABASE_URL = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_PUBLISHABLE_KEY = String(process.env.SUPABASE_PUBLISHABLE_KEY || '');
+const supabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY);
 
 const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || '').trim();
 const ADMIN_PASSWORD_SALT = String(process.env.ADMIN_PASSWORD_SALT || '').trim();
@@ -98,6 +102,99 @@ async function stripeRequest(pathname, { method = 'GET', form = null } = {}) {
     throw new Error(data.error?.message || `Stripe request failed (${response.status})`);
   }
   return data;
+}
+
+
+async function getSupabaseUser(req) {
+  if (!supabaseConfigured) return null;
+  const auth = String(req.headers.authorization || '');
+  if (!auth.startsWith('Bearer ')) return null;
+  const token = auth.slice(7).trim();
+  if (!token) return null;
+
+  const response = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      Authorization: `Bearer ${token}`
+    }
+  });
+  if (!response.ok) return null;
+  return await response.json();
+}
+
+async function findStripeEntitlementForUser(user) {
+  if (!stripeConfigured || !user?.id || !user?.email) return null;
+
+  const customers = await stripeRequest(`/v1/customers?email=${encodeURIComponent(user.email)}&limit=100`);
+  const customer = (customers.data || []).find(c => c.metadata?.scrap_user_id === user.id);
+  if (!customer) return null;
+
+  const subscriptions = await stripeRequest(`/v1/subscriptions?customer=${encodeURIComponent(customer.id)}&status=all&limit=100`);
+  const subscription = (subscriptions.data || []).find(subscriptionIsActive);
+  if (!subscription) return { active: false, customerId: customer.id };
+
+  const subscriptionPrice = subscription.items?.data?.[0]?.price || {};
+  const interval = subscriptionPrice.recurring?.interval || '';
+  const plan = interval === 'year' ? 'yearly' : interval === 'month' ? 'monthly' : 'subscriber';
+  return {
+    active: true,
+    user: { id: user.id, email: user.email },
+    customerId: customer.id,
+    subscription,
+    plan
+  };
+}
+
+function userAccessSignature(payload) {
+  if (!ACCESS_TOKEN_SECRET) return '';
+  return crypto.createHmac('sha256', ACCESS_TOKEN_SECRET).update(payload).digest('base64url');
+}
+
+function makeUserAccessToken(user) {
+  const payload = Buffer.from(JSON.stringify({
+    id: user.id,
+    email: user.email,
+    exp: Date.now() + 30 * 60 * 1000
+  })).toString('base64url');
+  return `${payload}.${userAccessSignature(payload)}`;
+}
+
+function readUserAccess(req) {
+  const token = parseCookies(req).scrap_user_access || '';
+  const splitAt = token.lastIndexOf('.');
+  if (splitAt <= 0) return null;
+  const payload = token.slice(0, splitAt);
+  const signature = token.slice(splitAt + 1);
+  const expected = userAccessSignature(payload);
+  if (!expected || signature.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!data?.id || !data?.email || Number(data.exp || 0) < Date.now()) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function setUserAccessCookie(req, res, user) {
+  const secure = req.protocol === 'https' || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const parts = [
+    `scrap_user_access=${encodeURIComponent(makeUserAccessToken(user))}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=1800'
+  ];
+  if (secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearUserAccessCookie(req, res) {
+  const secure = req.protocol === 'https' || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const parts = ['scrap_user_access=', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 function parseCookies(req) {
@@ -244,6 +341,23 @@ async function loadEntitlement(req) {
     return { active: true, admin: true, plan: 'admin', username: adminUsername };
   }
 
+  const cachedUser = readUserAccess(req);
+  if (cachedUser) {
+    return { active: true, admin: false, plan: 'subscriber', user: cachedUser, cached: true };
+  }
+
+  const supabaseUser = await getSupabaseUser(req);
+  if (supabaseUser) {
+    try {
+      const linked = await findStripeEntitlementForUser(supabaseUser);
+      if (linked?.active) return linked;
+      return { active: false, admin: false, user: supabaseUser, reason: 'subscription_inactive' };
+    } catch (error) {
+      console.warn(`Account entitlement check failed: ${error.message}`);
+      return { active: false, admin: false, user: supabaseUser, reason: 'verification_failed' };
+    }
+  }
+
   if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return { active: false, admin: false, reason: 'billing_not_configured' };
   const sessionId = readAccessSessionId(req);
   if (!sessionId) return { active: false, reason: 'no_access_cookie' };
@@ -376,6 +490,29 @@ app.post('/api/admin/logout', (req, res) => {
   res.json({ ok: true });
 });
 
+app.get('/api/public-config', (req, res) => {
+  res.json({
+    ok: true,
+    supabase: supabaseConfigured ? {
+      url: SUPABASE_URL,
+      publishableKey: SUPABASE_PUBLISHABLE_KEY
+    } : null
+  });
+});
+
+app.post('/api/access/activate', async (req, res) => {
+  try {
+    const user = await getSupabaseUser(req);
+    if (!user) return res.status(401).json({ ok: false, error: 'Login required' });
+    const entitlement = await findStripeEntitlementForUser(user);
+    if (!entitlement?.active) return res.status(402).json({ ok: false, error: 'Active subscription required' });
+    setUserAccessCookie(req, res, user);
+    res.json({ ok: true, plan: entitlement.plan });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
 app.get('/api/billing/config', async (req, res) => {
   try {
     const [monthly, yearly] = await Promise.all([
@@ -397,15 +534,33 @@ app.get('/api/billing/config', async (req, res) => {
 app.post('/api/billing/checkout', async (req, res) => {
   try {
     if (!stripeConfigured) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
+    const user = await getSupabaseUser(req);
+    if (!user?.id || !user?.email) return res.status(401).json({ ok: false, error: 'Create an account or sign in before subscribing' });
+
     const plan = String(req.body?.plan || 'monthly').toLowerCase();
     const rawPrice = plan === 'yearly' ? STRIPE_PRICE_YEARLY : STRIPE_PRICE_MONTHLY;
     const interval = plan === 'yearly' ? 'year' : 'month';
     const price = await publicPlan(rawPrice, interval);
     if (!price) return res.status(503).json({ ok: false, error: `${plan} subscription price is not configured` });
 
+    const existingCustomers = await stripeRequest(`/v1/customers?email=${encodeURIComponent(user.email)}&limit=100`);
+    let customer = (existingCustomers.data || []).find(c => c.metadata?.scrap_user_id === user.id);
+    if (!customer) {
+      customer = await stripeRequest('/v1/customers', {
+        method: 'POST',
+        form: {
+          email: user.email,
+          'metadata[scrap_user_id]': user.id,
+          'metadata[app]': 'scrap_app_ai'
+        }
+      });
+    }
+
     const origin = requestOrigin(req);
     const form = {
       mode: 'subscription',
+      customer: customer.id,
+      client_reference_id: user.id,
       'line_items[0][quantity]': '1',
       success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${origin}/?checkout=cancelled`,
@@ -462,7 +617,8 @@ app.get('/api/subscription/status', async (req, res) => {
     active: entitlement.active,
     admin: Boolean(entitlement.admin),
     plan: entitlement.active ? entitlement.plan : null,
-    reason: entitlement.active ? null : entitlement.reason
+    reason: entitlement.active ? null : entitlement.reason,
+    account: entitlement.user ? { id: entitlement.user.id, email: entitlement.user.email } : null
   });
 });
 
@@ -473,9 +629,12 @@ app.post('/api/billing/portal', async (req, res) => {
     if (!entitlement.active) return res.status(401).json({ ok: false, error: 'Active subscription required' });
     if (entitlement.admin) return res.status(403).json({ ok: false, error: 'Admin account does not use the billing portal' });
 
-    const customer = typeof entitlement.session.customer === 'string'
-      ? entitlement.session.customer
-      : entitlement.session.customer.id;
+    const customer = entitlement.customerId || (
+      typeof entitlement.session?.customer === 'string'
+        ? entitlement.session.customer
+        : entitlement.session?.customer?.id
+    );
+    if (!customer) return res.status(409).json({ ok: false, error: 'Billing customer could not be resolved' });
     const portal = await stripeRequest('/v1/billing_portal/sessions', {
       method: 'POST',
       form: {
@@ -491,6 +650,7 @@ app.post('/api/billing/portal', async (req, res) => {
 
 app.post('/api/billing/logout', (req, res) => {
   clearAccessCookie(req, res);
+  clearUserAccessCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -629,7 +789,8 @@ app.get('/health', (req, res) => {
     liveSearchReady: Object.values(providerConfig).some(Boolean),
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     billingMode: stripeConfigured ? stripeMode : null,
-    adminConfigured
+    adminConfigured,
+    supabaseConfigured
   });
 });
 
@@ -710,6 +871,7 @@ app.listen(PORT, () => {
   console.log(`Value Scanner v${APP_VERSION} running on port ${PORT}`);
   console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? `CONFIGURED (${stripeMode})` : 'NOT CONFIGURED'}`);
   console.log(`Admin login: ${adminConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
+  console.log(`Customer accounts: ${supabaseConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
