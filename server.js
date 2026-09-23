@@ -31,7 +31,16 @@ const analyticsAttempts = new Map();
 const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || '').trim();
 const ADMIN_PASSWORD_SALT = String(process.env.ADMIN_PASSWORD_SALT || '').trim();
 const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || '').trim();
-const adminConfigured = Boolean(ADMIN_USERNAME && ADMIN_PASSWORD_SALT && ADMIN_PASSWORD_HASH && ACCESS_TOKEN_SECRET);
+const JESS_ADMIN_USERNAME = String(process.env.JESS_ADMIN_USERNAME || '').trim();
+const JESS_ADMIN_PASSWORD_SALT = String(process.env.JESS_ADMIN_PASSWORD_SALT || '').trim();
+const JESS_ADMIN_PASSWORD_HASH = String(process.env.JESS_ADMIN_PASSWORD_HASH || '').trim();
+
+const adminAccounts = [
+  { username: ADMIN_USERNAME, salt: ADMIN_PASSWORD_SALT, hash: ADMIN_PASSWORD_HASH },
+  { username: JESS_ADMIN_USERNAME, salt: JESS_ADMIN_PASSWORD_SALT, hash: JESS_ADMIN_PASSWORD_HASH }
+].filter(account => account.username && account.salt && account.hash);
+
+const adminConfigured = Boolean(adminAccounts.length && ACCESS_TOKEN_SECRET);
 const adminAttempts = new Map();
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
@@ -303,7 +312,7 @@ function readAdminUsername(req) {
   const expected = adminSignature(username);
   if (!expected || signature.length !== expected.length) return '';
   const valid = crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
-  return valid && username === ADMIN_USERNAME ? username : '';
+  return valid && adminAccounts.some(account => account.username === username) ? username : '';
 }
 
 function setAdminCookie(req, res, username) {
@@ -326,12 +335,14 @@ function clearAdminCookie(req, res) {
   res.append('Set-Cookie', parts.join('; '));
 }
 
-function verifyAdminPassword(password) {
+function verifyAdminPassword(username, password) {
   if (!adminConfigured) return false;
+  const account = adminAccounts.find(candidate => candidate.username === username);
+  if (!account) return false;
   try {
-    const actual = crypto.scryptSync(String(password || ''), Buffer.from(ADMIN_PASSWORD_SALT, 'hex'), 32).toString('hex');
-    if (actual.length !== ADMIN_PASSWORD_HASH.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(ADMIN_PASSWORD_HASH));
+    const actual = crypto.scryptSync(String(password || ''), Buffer.from(account.salt, 'hex'), 32).toString('hex');
+    if (actual.length !== account.hash.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(account.hash));
   } catch {
     return false;
   }
@@ -549,8 +560,8 @@ app.post('/api/admin/login', (req, res) => {
 
   const username = String(req.body?.username || '').trim();
   const password = String(req.body?.password || '');
-  const usernameMatch = username === ADMIN_USERNAME;
-  const passwordMatch = verifyAdminPassword(password);
+  const usernameMatch = adminAccounts.some(account => account.username === username);
+  const passwordMatch = verifyAdminPassword(username, password);
 
   if (!usernameMatch || !passwordMatch) {
     recordAdminFailure(req);
