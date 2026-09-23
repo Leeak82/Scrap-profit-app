@@ -3,6 +3,74 @@ let currentItem = null;
 let deferredPrompt = null;
 let selectedPhotoName = '';
 
+function cloudAccount() {
+  const account = window.scrapAccount || {};
+  const config = account.config;
+  const session = account.session;
+  const user = account.user;
+  return config?.url && config?.publishableKey && session?.access_token && user?.id
+    ? { config, session, user }
+    : null;
+}
+
+async function cloudRequest(path, options = {}) {
+  const account = cloudAccount();
+  if (!account) throw new Error('Cloud account is not available');
+  const response = await fetch(`${account.config.url}/rest/v1/${path}`, {
+    ...options,
+    headers: {
+      apikey: account.config.publishableKey,
+      Authorization: `Bearer ${account.session.access_token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
+  });
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!response.ok) throw new Error(data?.message || data?.error || `Cloud save failed (${response.status})`);
+  return data;
+}
+
+function itemToCloudRow(item) {
+  const account = cloudAccount();
+  return {
+    user_id: account.user.id,
+    item_name: item.item,
+    category: item.category,
+    low_comp: item.low,
+    high_comp: item.high,
+    fair_price: item.fairPrice,
+    fast_price: item.fastPrice,
+    floor_price: item.floorPrice,
+    hold_price: item.holdPrice,
+    priority_score: item.score,
+    photo_name: item.photo || null,
+    listing_text: item.listingText || '',
+    source_data: {
+      created_display: item.created || new Date().toLocaleString()
+    }
+  };
+}
+
+function cloudRowToItem(row) {
+  return {
+    id: row.id,
+    item: row.item_name,
+    category: row.category,
+    low: Number(row.low_comp || 0),
+    high: Number(row.high_comp || 0),
+    fairPrice: Number(row.fair_price || 0),
+    fastPrice: Number(row.fast_price || 0),
+    floorPrice: Number(row.floor_price || 0),
+    holdPrice: Number(row.hold_price || 0),
+    score: Number(row.priority_score || 0),
+    photo: row.photo_name || '',
+    listingText: row.listing_text || '',
+    created: row.source_data?.created_display || new Date(row.created_at).toLocaleString()
+  };
+}
+
 const categoryTips = {
   general: ['Check current listings and sold-looking comps', 'Bundle low-value items', 'Clean before photos'],
   tools: ['Brand matters: Snap-on, Matco, Milwaukee, DeWalt, Makita', 'Sets sell better than singles', 'Show model numbers'],
@@ -267,7 +335,7 @@ function analyze() {
   const tips = categoryTips[category] || categoryTips.general;
   const post = listingText(item, category, fastPrice, fairPrice);
 
-  currentItem = { item, category, low, high, fairPrice, fastPrice, floorPrice, holdPrice, score, photo: selectedPhotoName, created: new Date().toLocaleString() };
+  currentItem = { item, category, low, high, fairPrice, fastPrice, floorPrice, holdPrice, score, photo: selectedPhotoName, listingText: post, created: new Date().toLocaleString() };
   els('result').innerHTML = `
     <h2>2. Result</h2>
     <div class="priceBig">List at $${fastPrice}</div>
@@ -289,29 +357,80 @@ async function copyPost() {
   catch { alert('Copy failed. Long press the text and copy manually.'); }
 }
 
-function saveItem() {
+async function saveItem() {
   if (!currentItem) { analyze(); if (!currentItem) return; }
-  const inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
-  inv.push(currentItem);
-  localStorage.setItem('valueScannerInventory', JSON.stringify(inv));
-  renderInventory();
+
+  try {
+    if (cloudAccount()) {
+      await cloudRequest('scrap_items', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify(itemToCloudRow(currentItem))
+      });
+    } else {
+      const inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
+      inv.push(currentItem);
+      localStorage.setItem('valueScannerInventory', JSON.stringify(inv));
+    }
+    await renderInventory();
+  } catch (error) {
+    alert(`Save failed: ${error.message}`);
+  }
 }
 
-function clearInventory() {
+async function clearInventory() {
   if (!confirm('Clear saved inventory?')) return;
-  localStorage.removeItem('valueScannerInventory');
-  renderInventory();
+  try {
+    const account = cloudAccount();
+    if (account) {
+      await cloudRequest(`scrap_items?user_id=eq.${encodeURIComponent(account.user.id)}`, {
+        method: 'DELETE',
+        headers: { Prefer: 'return=minimal' }
+      });
+    } else {
+      localStorage.removeItem('valueScannerInventory');
+    }
+    await renderInventory();
+  } catch (error) {
+    alert(`Clear failed: ${error.message}`);
+  }
 }
 
-function renderInventory() {
-  const inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
+async function renderInventory() {
+  let inv = [];
+  try {
+    if (cloudAccount()) {
+      const rows = await cloudRequest('scrap_items?select=*&order=created_at.desc', { method: 'GET' });
+      inv = Array.isArray(rows) ? rows.map(cloudRowToItem) : [];
+    } else {
+      inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
+    }
+  } catch (error) {
+    els('inventory').innerHTML = `<div class="action warningBox"><b>Inventory sync error:</b> ${error.message}</div>`;
+    return;
+  }
+
   const totalFast = inv.reduce((sum, x) => sum + Number(x.fastPrice || 0), 0);
   const totalHold = inv.reduce((sum, x) => sum + Number(x.holdPrice || 0), 0);
-  els('inventory').innerHTML = `<div class="action"><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> $${totalFast}<br><b>Hold-out total:</b> $${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list $${x.fastPrice} • priority ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}<br><small>${x.created}</small></div>`).join('')}`;
+  const storageLabel = cloudAccount() ? 'Cloud inventory' : 'Admin local inventory';
+  els('inventory').innerHTML = `<div class="action"><b>${storageLabel}</b><br><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> ${totalFast}<br><b>Hold-out total:</b> ${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list ${x.fastPrice} • priority ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}${x.listingText ? '<br><span class="tiny">Listing text saved</span>' : ''}<br><small>${x.created}</small></div>`).join('')}`;
 }
 
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; els('installBtn').classList.remove('hidden'); });
-els('installBtn').addEventListener('click', async () => { if (!deferredPrompt) return; deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt = null; els('installBtn').classList.add('hidden'); });
+const installBtn = els('installBtn');
+if (installBtn) {
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    deferredPrompt = e;
+    installBtn.classList.remove('hidden');
+  });
+  installBtn.addEventListener('click', async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    installBtn.classList.add('hidden');
+  });
+}
 // Offline service-worker caching is intentionally disabled for subscription access control.
 els('photoInput').addEventListener('change', handlePhoto);
 ['itemName', 'category'].forEach(id => els(id).addEventListener('input', buildLinks));

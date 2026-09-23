@@ -1,6 +1,6 @@
 {
   "name": "storage-unit-value-scanner",
-  "version": "6.1.0",
+  "version": "6.2.0",
   "description": "Subscription-gated resale and scrap value assistant with optional live search providers.",
   "main": "server.js",
   "type": "module",

@@ -7,7 +7,15 @@ const yearlyButton = document.getElementById('yearlySubscribe');
 const showAdminLoginButton = document.getElementById('showAdminLogin');
 const adminLoginForm = document.getElementById('adminLoginForm');
 const adminLoginStatus = document.getElementById('adminLoginStatus');
+const customerAuthForm = document.getElementById('customerAuthForm');
+const authStatus = document.getElementById('authStatus');
+const authIdentity = document.getElementById('authIdentity');
+const logoutAccountButton = document.getElementById('logoutAccount');
+
 let currentIsAdmin = false;
+let publicConfig = null;
+let authSession = null;
+let authUser = null;
 
 function formatPrice(price) {
   if (!price || price.amount == null) return 'Unavailable';
@@ -19,15 +27,124 @@ function formatPrice(price) {
   return `${amount}${interval}`;
 }
 
+function authHeaders() {
+  return authSession?.access_token ? { Authorization: `Bearer ${authSession.access_token}` } : {};
+}
+
 async function requestJson(url, options = {}) {
   const response = await fetch(url, {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(options.headers || {}) },
     ...options
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok === false) throw new Error(data.error || `Request failed (${response.status})`);
   return data;
+}
+
+function saveSession(session) {
+  authSession = session || null;
+  if (authSession) localStorage.setItem('scrapSupabaseSession', JSON.stringify(authSession));
+  else localStorage.removeItem('scrapSupabaseSession');
+  window.scrapAccount = {
+    get session() { return authSession; },
+    get user() { return authUser; },
+    get config() { return publicConfig?.supabase || null; }
+  };
+}
+
+async function supabaseFetch(path, options = {}) {
+  const config = publicConfig?.supabase;
+  if (!config?.url || !config?.publishableKey) throw new Error('Customer accounts are not configured');
+  const { accessToken, skipAuth = false, headers: extraHeaders = {}, ...fetchOptions } = options;
+  const headers = {
+    apikey: config.publishableKey,
+    'Content-Type': 'application/json',
+    ...extraHeaders
+  };
+  const token = skipAuth ? '' : (accessToken || authSession?.access_token || '');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`${config.url}${path}`, { ...fetchOptions, headers });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.msg || data.message || data.error_description || data.error || `Account request failed (${response.status})`);
+  return data;
+}
+
+async function refreshSessionIfNeeded() {
+  if (!authSession?.refresh_token) return false;
+  const expiresAtMs = Number(authSession.expires_at || 0) * 1000;
+  if (expiresAtMs && expiresAtMs - Date.now() > 60000) return true;
+
+  try {
+    const data = await supabaseFetch('/auth/v1/token?grant_type=refresh_token', {
+      method: 'POST',
+      body: JSON.stringify({ refresh_token: authSession.refresh_token }),
+      skipAuth: true
+    });
+    saveSession(data);
+    return true;
+  } catch {
+    saveSession(null);
+    authUser = null;
+    return false;
+  }
+}
+
+async function restoreAccount() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('scrapSupabaseSession') || 'null');
+    if (!saved?.access_token) return false;
+    saveSession(saved);
+    await refreshSessionIfNeeded();
+    if (!authSession?.access_token) return false;
+    authUser = await supabaseFetch('/auth/v1/user', { method: 'GET' });
+    return Boolean(authUser?.id);
+  } catch {
+    saveSession(null);
+    authUser = null;
+    return false;
+  }
+}
+
+async function customerLogin(email, password) {
+  const data = await supabaseFetch('/auth/v1/token?grant_type=password', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+    skipAuth: true
+  });
+  saveSession(data);
+  authUser = data.user || await supabaseFetch('/auth/v1/user', { method: 'GET' });
+}
+
+async function customerSignup(email, password) {
+  const data = await supabaseFetch('/auth/v1/signup', {
+    method: 'POST',
+    body: JSON.stringify({
+      email,
+      password,
+      options: { email_redirect_to: location.origin }
+    }),
+    accessToken: null
+  });
+  if (data.session?.access_token) {
+    saveSession(data.session);
+    authUser = data.user || await supabaseFetch('/auth/v1/user', { method: 'GET' });
+    return true;
+  }
+  authUser = data.user || null;
+  return false;
+}
+
+async function customerLogout() {
+  try {
+    if (authSession?.access_token) {
+      await supabaseFetch('/auth/v1/logout', { method: 'POST' });
+    }
+  } catch {}
+  try { await requestJson('/api/billing/logout', { method: 'POST', body: '{}' }); } catch {}
+  saveSession(null);
+  authUser = null;
+  location.reload();
 }
 
 async function clearLegacyOfflineAccess() {
@@ -65,10 +182,10 @@ async function activateCheckoutReturn() {
 function loadProtectedApp() {
   if (document.querySelector('script[data-protected-app]')) return;
   const script = document.createElement('script');
-  script.src = '/app.js?v=6';
+  script.src = '/app.js?v=8';
   script.dataset.protectedApp = 'true';
   script.onerror = () => {
-    gateStatus.textContent = 'Your subscription is active, but the app failed to load. Refresh the page.';
+    gateStatus.textContent = 'Access is active, but the app failed to load. Refresh the page.';
   };
   document.body.appendChild(script);
 }
@@ -78,9 +195,27 @@ async function showSubscriber(plan, isAdmin = false) {
   gate.classList.add('hidden');
   appShell.classList.remove('hidden');
   accountBar.classList.remove('hidden');
-  document.getElementById('accountPlan').textContent = currentIsAdmin ? 'admin' : (plan ? `${plan} plan` : 'active subscription');
+
+  const label = currentIsAdmin
+    ? 'admin'
+    : `${authUser?.email || 'account'} • ${plan || 'subscriber'}`;
+  document.getElementById('accountPlan').textContent = label;
   document.getElementById('manageBilling').textContent = currentIsAdmin ? 'Admin Logout' : 'Manage Billing';
+  logoutAccountButton.classList.toggle('hidden', currentIsAdmin);
+
+  if (!currentIsAdmin) {
+    await requestJson('/api/access/activate', { method: 'POST', body: '{}' });
+  }
   loadProtectedApp();
+}
+
+async function updateAuthUi() {
+  const signedIn = Boolean(authUser?.id);
+  authIdentity.textContent = signedIn ? `Signed in as ${authUser.email}` : 'Sign in or create an account to subscribe.';
+  customerAuthForm.classList.toggle('hidden', signedIn);
+  document.getElementById('signedInActions').classList.toggle('hidden', !signedIn);
+  monthlyButton.disabled = !signedIn || monthlyButton.dataset.available !== 'true';
+  yearlyButton.disabled = !signedIn || yearlyButton.dataset.available !== 'true';
 }
 
 async function showPaywall() {
@@ -94,22 +229,26 @@ async function showPaywall() {
       gateStatus.textContent = 'Subscription checkout is being configured. Please check back shortly.';
       monthlyButton.disabled = true;
       yearlyButton.disabled = true;
-      return;
+    } else {
+      monthlyButton.textContent = config.monthly ? `Subscribe — ${formatPrice(config.monthly)}` : 'Monthly unavailable';
+      yearlyButton.textContent = config.yearly ? `Subscribe — ${formatPrice(config.yearly)}` : 'Yearly unavailable';
+      monthlyButton.dataset.available = config.monthly ? 'true' : 'false';
+      yearlyButton.dataset.available = config.yearly ? 'true' : 'false';
+      if (!gateStatus.textContent || gateStatus.textContent === 'Checking subscription...') {
+        gateStatus.textContent = authUser ? 'Choose a plan to unlock the full app.' : 'Create an account or sign in first.';
+      }
     }
-
-    monthlyButton.textContent = config.monthly ? `Subscribe — ${formatPrice(config.monthly)}` : 'Monthly unavailable';
-    yearlyButton.textContent = config.yearly ? `Subscribe — ${formatPrice(config.yearly)}` : 'Yearly unavailable';
-    monthlyButton.disabled = !config.monthly;
-    yearlyButton.disabled = !config.yearly;
-    if (!gateStatus.textContent) gateStatus.textContent = 'Choose a plan to unlock the full app.';
   } catch (error) {
     gateStatus.textContent = `Billing error: ${error.message}`;
-    monthlyButton.disabled = true;
-    yearlyButton.disabled = true;
   }
+  await updateAuthUi();
 }
 
 async function subscribe(plan) {
+  if (!authUser) {
+    authStatus.textContent = 'Sign in or create an account first.';
+    return;
+  }
   gateStatus.textContent = 'Opening secure checkout...';
   try {
     const data = await requestJson('/api/billing/checkout', {
@@ -129,7 +268,6 @@ async function manageBilling() {
       location.reload();
       return;
     }
-
     const data = await requestJson('/api/billing/portal', { method: 'POST', body: '{}' });
     location.href = data.url;
   } catch (error) {
@@ -164,14 +302,58 @@ async function adminLogin(event) {
   }
 }
 
+async function handleCustomerAuth(event) {
+  event.preventDefault();
+  const action = event.submitter?.value || 'login';
+  const email = document.getElementById('customerEmail').value.trim();
+  const password = document.getElementById('customerPassword').value;
+  authStatus.textContent = action === 'signup' ? 'Creating account...' : 'Signing in...';
+
+  try {
+    if (action === 'signup') {
+      const signedIn = await customerSignup(email, password);
+      if (!signedIn) {
+        authStatus.textContent = 'Account created. Check your email to confirm it, then sign in.';
+        return;
+      }
+      authStatus.textContent = 'Account created and signed in.';
+    } else {
+      await customerLogin(email, password);
+      authStatus.textContent = 'Signed in.';
+    }
+
+    const status = await requestJson('/api/subscription/status');
+    if (status.active) {
+      await showSubscriber(status.plan, status.admin);
+    } else {
+      gateStatus.textContent = 'Account ready. Choose a subscription plan.';
+      await showPaywall();
+    }
+  } catch (error) {
+    authStatus.textContent = error.message;
+  }
+}
+
 monthlyButton.addEventListener('click', () => subscribe('monthly'));
 yearlyButton.addEventListener('click', () => subscribe('yearly'));
 showAdminLoginButton.addEventListener('click', toggleAdminLogin);
 adminLoginForm.addEventListener('submit', adminLogin);
+customerAuthForm.addEventListener('submit', handleCustomerAuth);
 document.getElementById('manageBilling').addEventListener('click', manageBilling);
+logoutAccountButton.addEventListener('click', customerLogout);
+document.getElementById('paywallLogout').addEventListener('click', customerLogout);
 
 (async function boot() {
   await clearLegacyOfflineAccess();
+
+  try {
+    publicConfig = await requestJson('/api/public-config');
+  } catch (error) {
+    gateStatus.textContent = `Account setup error: ${error.message}`;
+  }
+
+  await restoreAccount();
+
   try {
     await activateCheckoutReturn();
   } catch (error) {
