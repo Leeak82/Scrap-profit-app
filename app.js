@@ -416,8 +416,21 @@ async function renderInventory() {
   els('inventory').innerHTML = `<div class="action"><b>${storageLabel}</b><br><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> ${totalFast}<br><b>Hold-out total:</b> ${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list ${x.fastPrice} • priority ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}${x.listingText ? '<br><span class="tiny">Listing text saved</span>' : ''}<br><small>${x.created}</small></div>`).join('')}`;
 }
 
-window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; els('installBtn').classList.remove('hidden'); });
-els('installBtn').addEventListener('click', async () => { if (!deferredPrompt) return; deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt = null; els('installBtn').classList.add('hidden'); });
+const installBtn = els('installBtn');
+if (installBtn) {
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    deferredPrompt = e;
+    installBtn.classList.remove('hidden');
+  });
+  installBtn.addEventListener('click', async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    installBtn.classList.add('hidden');
+  });
+}
 // Offline service-worker caching is intentionally disabled for subscription access control.
 els('photoInput').addEventListener('change', handlePhoto);
 ['itemName', 'category'].forEach(id => els(id).addEventListener('input', buildLinks));
