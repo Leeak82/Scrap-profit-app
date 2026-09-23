@@ -7,7 +7,7 @@ import path from 'path';
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-const APP_VERSION = '6.0.0';
+const APP_VERSION = '6.1.0';
 const RUN_PROVIDER_SELF_TEST = String(process.env.RUN_PROVIDER_SELF_TEST || '').toLowerCase() === 'true';
 const ROOT_DIR = process.cwd();
 
@@ -20,6 +20,12 @@ const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || STRIPE_SECRET_KEY
 const stripeConfigured = Boolean(STRIPE_SECRET_KEY);
 const stripeMode = STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : STRIPE_SECRET_KEY.startsWith('sk_test_') ? 'test' : 'unknown';
 const STRIPE_CURRENCY = String(process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
+
+const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || '').trim();
+const ADMIN_PASSWORD_SALT = String(process.env.ADMIN_PASSWORD_SALT || '').trim();
+const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || '').trim();
+const adminConfigured = Boolean(ADMIN_USERNAME && ADMIN_PASSWORD_SALT && ADMIN_PASSWORD_HASH && ACCESS_TOKEN_SECRET);
+const adminAttempts = new Map();
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
@@ -104,6 +110,89 @@ function parseCookies(req) {
   );
 }
 
+
+function adminSignature(username) {
+  if (!ACCESS_TOKEN_SECRET) return '';
+  return crypto.createHmac('sha256', ACCESS_TOKEN_SECRET).update(`admin:${username}`).digest('base64url');
+}
+
+function makeAdminToken(username) {
+  return `${username}.${adminSignature(username)}`;
+}
+
+function readAdminUsername(req) {
+  const token = parseCookies(req).scrap_admin || '';
+  const splitAt = token.lastIndexOf('.');
+  if (splitAt <= 0) return '';
+  const username = token.slice(0, splitAt);
+  const signature = token.slice(splitAt + 1);
+  const expected = adminSignature(username);
+  if (!expected || signature.length !== expected.length) return '';
+  const valid = crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+  return valid && username === ADMIN_USERNAME ? username : '';
+}
+
+function setAdminCookie(req, res, username) {
+  const secure = req.protocol === 'https' || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const parts = [
+    `scrap_admin=${encodeURIComponent(makeAdminToken(username))}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=2592000'
+  ];
+  if (secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearAdminCookie(req, res) {
+  const secure = req.protocol === 'https' || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const parts = ['scrap_admin=', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function verifyAdminPassword(password) {
+  if (!adminConfigured) return false;
+  try {
+    const actual = crypto.scryptSync(String(password || ''), Buffer.from(ADMIN_PASSWORD_SALT, 'hex'), 32).toString('hex');
+    if (actual.length !== ADMIN_PASSWORD_HASH.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(ADMIN_PASSWORD_HASH));
+  } catch {
+    return false;
+  }
+}
+
+function adminRateKey(req) {
+  return String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+}
+
+function adminLoginAllowed(req) {
+  const key = adminRateKey(req);
+  const now = Date.now();
+  const current = adminAttempts.get(key);
+  if (!current || now - current.startedAt > 15 * 60 * 1000) {
+    adminAttempts.set(key, { startedAt: now, attempts: 0 });
+    return true;
+  }
+  return current.attempts < 5;
+}
+
+function recordAdminFailure(req) {
+  const key = adminRateKey(req);
+  const now = Date.now();
+  const current = adminAttempts.get(key);
+  if (!current || now - current.startedAt > 15 * 60 * 1000) {
+    adminAttempts.set(key, { startedAt: now, attempts: 1 });
+  } else {
+    current.attempts += 1;
+  }
+}
+
+function clearAdminFailures(req) {
+  adminAttempts.delete(adminRateKey(req));
+}
+
 function accessSignature(sessionId) {
   if (!ACCESS_TOKEN_SECRET) return '';
   return crypto.createHmac('sha256', ACCESS_TOKEN_SECRET).update(sessionId).digest('base64url');
@@ -150,7 +239,12 @@ function subscriptionIsActive(subscription) {
 }
 
 async function loadEntitlement(req) {
-  if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return { active: false, reason: 'billing_not_configured' };
+  const adminUsername = readAdminUsername(req);
+  if (adminConfigured && adminUsername) {
+    return { active: true, admin: true, plan: 'admin', username: adminUsername };
+  }
+
+  if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return { active: false, admin: false, reason: 'billing_not_configured' };
   const sessionId = readAccessSessionId(req);
   if (!sessionId) return { active: false, reason: 'no_access_cookie' };
 
@@ -253,6 +347,35 @@ app.get('/app.js', requireSubscription, (req, res) => {
   res.sendFile(path.join(ROOT_DIR, 'app.js'));
 });
 
+
+app.post('/api/admin/login', (req, res) => {
+  if (!adminConfigured) {
+    return res.status(503).json({ ok: false, error: 'Admin login is not configured' });
+  }
+  if (!adminLoginAllowed(req)) {
+    return res.status(429).json({ ok: false, error: 'Too many login attempts. Try again later.' });
+  }
+
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  const usernameMatch = username === ADMIN_USERNAME;
+  const passwordMatch = verifyAdminPassword(password);
+
+  if (!usernameMatch || !passwordMatch) {
+    recordAdminFailure(req);
+    return res.status(401).json({ ok: false, error: 'Invalid admin credentials' });
+  }
+
+  clearAdminFailures(req);
+  setAdminCookie(req, res, username);
+  res.json({ ok: true, admin: true, username });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  clearAdminCookie(req, res);
+  res.json({ ok: true });
+});
+
 app.get('/api/billing/config', async (req, res) => {
   try {
     const [monthly, yearly] = await Promise.all([
@@ -337,6 +460,7 @@ app.get('/api/subscription/status', async (req, res) => {
     ok: true,
     configured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     active: entitlement.active,
+    admin: Boolean(entitlement.admin),
     plan: entitlement.active ? entitlement.plan : null,
     reason: entitlement.active ? null : entitlement.reason
   });
@@ -347,6 +471,7 @@ app.post('/api/billing/portal', async (req, res) => {
     if (!stripeConfigured) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
     const entitlement = await loadEntitlement(req);
     if (!entitlement.active) return res.status(401).json({ ok: false, error: 'Active subscription required' });
+    if (entitlement.admin) return res.status(403).json({ ok: false, error: 'Admin account does not use the billing portal' });
 
     const customer = typeof entitlement.session.customer === 'string'
       ? entitlement.session.customer
@@ -503,7 +628,8 @@ app.get('/health', (req, res) => {
     providers: providerConfig,
     liveSearchReady: Object.values(providerConfig).some(Boolean),
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
-    billingMode: stripeConfigured ? stripeMode : null
+    billingMode: stripeConfigured ? stripeMode : null,
+    adminConfigured
   });
 });
 
@@ -583,6 +709,7 @@ async function billingSelfTest() {
 app.listen(PORT, () => {
   console.log(`Value Scanner v${APP_VERSION} running on port ${PORT}`);
   console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? `CONFIGURED (${stripeMode})` : 'NOT CONFIGURED'}`);
+  console.log(`Admin login: ${adminConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
