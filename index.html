@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#071018" />
   <title>Scrap App AI</title>
   <link rel="manifest" href="manifest.json?v=6" />
-  <link rel="stylesheet" href="style.css?v=6" />
+  <link rel="stylesheet" href="style.css?v=7" />
 </head>
 <body>
   <header class="hero">
@@ -31,6 +31,15 @@
         <button id="yearlySubscribe" class="blue">Loading yearly plan...</button>
       </div>
       <div id="gateStatus" class="action">Checking subscription...</div>
+      <button id="showAdminLogin" class="ghost adminLoginToggle">Admin Login</button>
+      <form id="adminLoginForm" class="adminLoginForm hidden">
+        <label for="adminUsername">Admin username</label>
+        <input id="adminUsername" name="username" autocomplete="username" required />
+        <label for="adminPassword">Admin password</label>
+        <input id="adminPassword" name="password" type="password" autocomplete="current-password" required />
+        <button type="submit" class="blue">Sign In as Admin</button>
+        <div id="adminLoginStatus" class="tiny"></div>
+      </form>
       <p class="tiny">Recurring subscription. Billing and cancellation are handled securely through Stripe.</p>
     </div>
   </section>
@@ -154,6 +163,6 @@
     Built for fast storage-unit triage. Asking prices and scoring are estimates; verify comps and local scrap rates before selling.
   </footer>
 
-  <script src="/gate.js?v=6"></script>
+  <script src="/gate.js?v=7"></script>
 </body>
 </html>
