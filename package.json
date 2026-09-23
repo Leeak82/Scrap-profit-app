@@ -1,1 +1,21 @@
-{"name":"storage-unit-value-scanner","version":"5.0.0","description":"Storage-unit resale and scrap value assistant with verified manual comps and optional live search providers.","main":"server.js","type":"module","scripts":{"start":"node server.js","dev":"node server.js","test":"node --check server.js && node --check app.js"},"engines":{"node":">=18"},"dependencies":{"cors":"^2.8.5","dotenv":"^16.4.7","express":"^4.21.2"}}
+{
+  "name": "storage-unit-value-scanner",
+  "version": "5.1.0",
+  "description": "Storage-unit resale and scrap value assistant with verified manual comps and optional live search providers.",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node --check server.js && node --check app.js",
+    "prestart": "npm test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}

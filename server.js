@@ -5,11 +5,19 @@ import cors from 'cors';
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+const APP_VERSION = '5.1.0';
+const RUN_PROVIDER_SELF_TEST = String(process.env.RUN_PROVIDER_SELF_TEST || '').toLowerCase() === 'true';
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || '';
 const GOOGLE_CX = process.env.GOOGLE_CX || '';
+
+const providerConfig = {
+  serpapi: Boolean(SERPAPI_KEY),
+  brave: Boolean(BRAVE_API_KEY),
+  googleCustomSearch: Boolean(GOOGLE_API_KEY && GOOGLE_CX)
+};
 
 app.use(cors({ origin: ALLOWED_ORIGIN === '*' ? true : ALLOWED_ORIGIN }));
 app.use(express.json({ limit: '2mb' }));
@@ -145,11 +153,9 @@ async function searchGoogleCustom(query, limit = 10) {
 app.get('/health', (req, res) => {
   res.json({
     ok: true,
-    providers: {
-      serpapi: Boolean(SERPAPI_KEY),
-      brave: Boolean(BRAVE_API_KEY),
-      googleCustomSearch: Boolean(GOOGLE_API_KEY && GOOGLE_CX)
-    }
+    version: APP_VERSION,
+    providers: providerConfig,
+    liveSearchReady: Object.values(providerConfig).some(Boolean)
   });
 });
 
@@ -185,6 +191,31 @@ app.get('/api/compare', async (req, res) => {
   }
 });
 
+async function providerSelfTest() {
+  const configured = Object.entries(providerConfig).filter(([, enabled]) => enabled).map(([name]) => name);
+  console.log(`Provider config: ${configured.length ? configured.join(', ') : 'NONE'}`);
+
+  if (!RUN_PROVIDER_SELF_TEST) {
+    console.log('Provider self-test: skipped (set RUN_PROVIDER_SELF_TEST=true to enable)');
+    return;
+  }
+
+  const checks = [];
+  if (providerConfig.serpapi) checks.push(['serpapi', () => searchSerpApi('Milwaukee M18 drill', 3)]);
+  if (providerConfig.brave) checks.push(['brave', () => searchBrave('Milwaukee M18 drill', 3)]);
+  if (providerConfig.googleCustomSearch) checks.push(['googleCustomSearch', () => searchGoogleCustom('Milwaukee M18 drill', 3)]);
+
+  for (const [name, run] of checks) {
+    try {
+      const items = await run();
+      console.log(`Provider self-test ${name}: PASS (${items.length} results)`);
+    } catch (error) {
+      console.error(`Provider self-test ${name}: FAIL - ${error.message}`);
+    }
+  }
+}
+
 app.listen(PORT, () => {
-  console.log(`Value Scanner non-eBay API running on port ${PORT}`);
+  console.log(`Value Scanner v${APP_VERSION} running on port ${PORT}`);
+  providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
