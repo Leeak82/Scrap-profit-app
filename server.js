@@ -590,10 +590,16 @@ app.post('/api/billing/checkout', async (req, res) => {
 app.post('/api/billing/activate', async (req, res) => {
   try {
     if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return res.status(503).json({ ok: false, error: 'Billing access is not configured' });
+    const user = await getSupabaseUser(req);
+    if (!user?.id) return res.status(401).json({ ok: false, error: 'Login required' });
+
     const sessionId = String(req.body?.sessionId || '').trim();
     if (!sessionId.startsWith('cs_')) return res.status(400).json({ ok: false, error: 'Invalid checkout session' });
 
     const session = await stripeRequest(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
+    if (session.client_reference_id && session.client_reference_id !== user.id) {
+      return res.status(403).json({ ok: false, error: 'Checkout session does not belong to this account' });
+    }
     if (!session.subscription || !session.customer) return res.status(402).json({ ok: false, error: 'Subscription checkout is not complete' });
     const subscriptionId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
     const subscription = await stripeRequest(`/v1/subscriptions/${encodeURIComponent(subscriptionId)}`);
