@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --check server.js && node --check app.js",
+    "test": "node --check server.js && node --check app.js && node --check gate.js",
     "prestart": "npm test"
   },
   "engines": {
