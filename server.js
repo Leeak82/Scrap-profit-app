@@ -939,10 +939,14 @@ function normalizeIdentification(raw = {}) {
       })).filter(source => source.title || source.url)
     : [];
   const verified = Boolean(raw.verified);
-  const rawConfidence = Math.max(0, Math.min(1, Number(raw.confidence || 0)));
+  const photoVerified = Boolean(raw.photoVerified);
+  const visualConfidence = Math.max(0, Math.min(1, Number(raw.visualConfidence ?? raw.confidence ?? 0)));
+  const rawConfidence = Math.max(0, Math.min(1, Number(raw.confidence || visualConfidence || 0)));
   const confidence = verified
     ? Math.min(rawConfidence || 0.5, evidenceSources.length >= 2 ? 0.95 : 0.78)
-    : Math.min(rawConfidence || 0.25, 0.49);
+    : photoVerified
+      ? Math.min(Math.max(rawConfidence, visualConfidence), 0.88)
+      : Math.min(rawConfidence || 0.25, 0.49);
   const itemName = String(raw.itemName || raw.searchQuery || '').trim().slice(0, 180);
   return {
     itemName,
@@ -952,10 +956,15 @@ function normalizeIdentification(raw = {}) {
     upc: String(raw.upc || '').replace(/\D/g, '').slice(0, 18),
     category,
     confidence,
+    visualConfidence,
     visibleText,
     visualDescription: String(raw.visualDescription || '').trim().slice(0, 700),
+    selfVerified: Boolean(raw.selfVerified),
+    selfCheck: String(raw.selfCheck || '').trim().slice(0, 700),
     notes: String(raw.notes || '').trim().slice(0, 500),
     verified,
+    photoVerified,
+    verificationMethod: String(raw.verificationMethod || (verified ? 'web' : photoVerified ? 'photo-self-check' : '')).trim().slice(0, 60),
     verificationReason: String(raw.verificationReason || '').trim().slice(0, 700),
     evidenceSources
   };
@@ -1075,10 +1084,13 @@ async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
     ocrText ? `Local OCR read: ${ocrText}. Treat OCR as noisy evidence that may contain mistakes.` : '',
     'Describe the physical object before deciding what it is: overall shape, nozzle/ports/openings, buttons, switches, vents, connectors, materials, handles, moving parts, and distinctive construction.',
     'Generate the best candidate identity from those observations, but do not treat the candidate as verified.',
+    'Before finalizing, challenge your own first interpretation: name at least one plausible alternative internally, compare it against the visible shape, controls, openings, branding, and markings, and reject the first guess if the physical evidence fits the alternative better.',
     'Return one JSON object only with these keys:',
-    'itemName, searchQuery, brand, model, upc, category, confidence, visibleText, visualDescription, notes.',
+    'itemName, searchQuery, brand, model, upc, category, confidence, visibleText, visualDescription, selfVerified, selfCheck, notes.',
     'category must be one of: general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
     'confidence is only confidence in the visual candidate and must be conservative.',
+    'selfVerified must be true only when your contradiction check still supports the final identity from the photo itself.',
+    'selfCheck must briefly state what alternative you considered and why the visible physical evidence favors the final identity.',
     'visibleText must contain only text actually visible in the image.',
     'visualDescription must contain observations, not guessed function.',
     'Do not invent a product function, brand, model, UPC, specification, or variant. Use empty strings when unsupported.'
@@ -1527,6 +1539,37 @@ async function probeResearchModel() {
 }
 
 
+function photoEvidenceCanStandAlone(candidate) {
+  const vc = Number(candidate?.visualConfidence ?? candidate?.confidence ?? 0);
+  if (!candidate?.selfVerified || !candidate?.itemName || !candidate?.visualDescription) return false;
+
+  const haystack = [
+    candidate.itemName,
+    candidate.brand,
+    candidate.model
+  ].filter(Boolean).join(' ').toLowerCase();
+
+  const textMatch = (candidate.visibleText || []).some(value => {
+    const t = String(value || '').trim().toLowerCase();
+    return t.length >= 3 && (haystack.includes(t) || t.includes(String(candidate.model || '').toLowerCase()) || t.includes(String(candidate.brand || '').toLowerCase()));
+  });
+
+  const detailedPhoto = String(candidate.visualDescription || '').trim().length >= 80;
+  return (vc >= 0.78 && textMatch) || (vc >= 0.9 && detailedPhoto);
+}
+
+function acceptPhotoEvidence(candidate, reason = '') {
+  return normalizeIdentification({
+    ...candidate,
+    verified: false,
+    photoVerified: true,
+    confidence: Math.max(Number(candidate.visualConfidence || candidate.confidence || 0), 0.72),
+    verificationMethod: 'photo-self-check',
+    verificationReason: reason || 'The photo analysis passed an internal contradiction check. Live web verification was unavailable or inconclusive.',
+    notes: 'Photo identity accepted so the workflow can continue; live web evidence can still refine it.'
+  });
+}
+
 async function verifyIdentityCandidate(candidate, ocrText = '') {
   if (!GROQ_API_KEY) {
     return normalizeIdentification({
@@ -1668,6 +1711,9 @@ async function verifyIdentityCandidate(candidate, ocrText = '') {
   });
 
   if (!merged.verified) {
+    if (photoEvidenceCanStandAlone(candidate)) {
+      return acceptPhotoEvidence(candidate, merged.verificationReason || 'Live web evidence was inconclusive, but the photo passed the internal contradiction check.');
+    }
     merged.confidence = Math.min(merged.confidence, 0.49);
   }
   return merged;
@@ -1728,13 +1774,15 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
       try {
         identification = await verifyIdentityCandidate(groqResult.identification, ocrText);
       } catch (verifyError) {
-        identification = normalizeIdentification({
-          ...groqResult.identification,
-          verified: false,
-          confidence: Math.min(Number(groqResult.identification.confidence || 0), 0.35),
-          verificationReason: 'Automatic verification was temporarily unavailable. The visual candidate is shown for review.',
-          notes: 'Visual candidate only; pricing and listing generation are withheld until identity is verified.'
-        });
+        identification = photoEvidenceCanStandAlone(groqResult.identification)
+          ? acceptPhotoEvidence(groqResult.identification, 'The photo passed the internal contradiction check; live web verification was temporarily unavailable.')
+          : normalizeIdentification({
+              ...groqResult.identification,
+              verified: false,
+              confidence: Math.min(Number(groqResult.identification.confidence || 0), 0.35),
+              verificationReason: 'Automatic verification was temporarily unavailable. The visual candidate is shown for review.',
+              notes: 'Visual candidate only; pricing and listing generation are withheld until identity is verified.'
+            });
       }
       return res.json({
         ok: true,
