@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#071018" />
-  <title>Storage Unit Value Scanner v5</title>
+  <title>Scrap App AI</title>
   <link rel="manifest" href="manifest.json?v=4" />
   <link rel="stylesheet" href="style.css?v=4" />
 </head>
@@ -15,13 +15,30 @@
       <h1>Value Scanner</h1>
       <p class="sub">Resale helper with photo workflow, optional live asking-price research, verified manual comps, scrap-rate math, inventory, and listing posts.</p>
     </div>
-    <button id="installBtn" class="ghost hidden">Install App</button>
+    <div id="accountBar" class="accountBar hidden">
+      <span>Subscriber • <span id="accountPlan">active subscription</span></span>
+      <button id="manageBilling" class="ghost">Manage Billing</button>
+    </div>
   </header>
 
-  <main class="shell">
+  <section id="subscriptionGate" class="shell">
+    <div class="card paywallCard">
+      <p class="eyebrow">Scrap App AI Membership</p>
+      <h2>Turn finds into money faster.</h2>
+      <p class="sub">Unlock the full item-value workflow, resale research tools, scrap calculator, inventory tracking, and listing generator.</p>
+      <div class="grid two paywallPlans">
+        <button id="monthlySubscribe" class="green">Loading monthly plan...</button>
+        <button id="yearlySubscribe" class="blue">Loading yearly plan...</button>
+      </div>
+      <div id="gateStatus" class="action">Checking subscription...</div>
+      <p class="tiny">Recurring subscription. Billing and cancellation are handled securely through Stripe.</p>
+    </div>
+  </section>
+
+  <main id="appShell" class="shell hidden">
     <section class="card scanner-card">
       <h2>1. Scan or describe the item</h2>
-      <p class="hint">Take/upload a photo, identify the item, then run live compare after your backend API is connected.</p>
+      <p class="hint">Take/upload a photo, identify the item, check current resale sources, and enter realistic comps.</p>
 
       <label class="cameraButton" for="photoInput">📷 Take / Upload Item Photo</label>
       <input id="photoInput" class="fileInput" type="file" accept="image/*" capture="environment" />
@@ -34,16 +51,6 @@
 
       <label>Item name / best guess</label>
       <input id="itemName" placeholder="Example: vintage Coleman lantern, saddle, Snap-on wrench set" />
-
-      <details class="scrapBox" open>
-        <summary>Live compare settings</summary>
-        <label>Backend API URL</label>
-        <input id="apiBase" placeholder="Example: https://your-value-scanner-api.onrender.com" />
-        <button class="blue" onclick="saveApiBase()">Save API URL</button>
-        <button class="green" onclick="liveCompare()">Live Compare Current Listings</button>
-        <div id="backendStatus" class="action">Checking backend...</div>
-        <p class="tiny">On Render, the app uses its own backend automatically. Live compare only works when a real search provider is configured; otherwise use the research links and enter verified comps manually.</p>
-      </details>
 
       <label>Category</label>
       <select id="category">
@@ -124,23 +131,17 @@
 
     <section class="card result-card" id="result">
       <h2>2. Result</h2>
-      <p class="empty">Enter an item name, run live compare or enter comps, then calculate the resale plan.</p>
-    </section>
-
-    <section class="card" id="liveResultsCard">
-      <h2>3. Live compare results</h2>
-      <p class="hint">Current listing results will appear here after the backend is connected.</p>
-      <div id="liveResults"></div>
+      <p class="empty">Enter an item name and realistic comps, then calculate the resale plan.</p>
     </section>
 
     <section class="card">
-      <h2>4. Research links</h2>
+      <h2>3. Research links</h2>
       <p class="hint">Backup links for manual verification.</p>
       <div id="links" class="linkGrid"></div>
     </section>
 
     <section class="card">
-      <h2>5. Inventory</h2>
+      <h2>4. Inventory</h2>
       <div class="grid two">
         <button onclick="saveItem()">Save Current Item</button>
         <button class="danger" onclick="clearInventory()">Clear Inventory</button>
@@ -153,6 +154,6 @@
     Built for fast storage-unit triage. Asking prices and scoring are estimates; verify comps and local scrap rates before selling.
   </footer>
 
-  <script src="app.js?v=5"></script>
+  <script src="/gate.js?v=6"></script>
 </body>
 </html>
