@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#071018" />
   <title>Scrap App AI</title>
   <link rel="manifest" href="manifest.json?v=6" />
-  <link rel="stylesheet" href="style.css?v=7" />
+  <link rel="stylesheet" href="style.css?v=8" />
 </head>
 <body>
   <header class="hero">
@@ -16,8 +16,9 @@
       <p class="sub">Resale helper with photo workflow, optional live asking-price research, verified manual comps, scrap-rate math, inventory, and listing posts.</p>
     </div>
     <div id="accountBar" class="accountBar hidden">
-      <span>Subscriber • <span id="accountPlan">active subscription</span></span>
+      <span><span id="accountPlan">active subscription</span></span>
       <button id="manageBilling" class="ghost">Manage Billing</button>
+      <button id="logoutAccount" class="ghost">Sign Out</button>
     </div>
   </header>
 
@@ -26,9 +27,27 @@
       <p class="eyebrow">Scrap App AI Membership</p>
       <h2>Turn finds into money faster.</h2>
       <p class="sub">Unlock the full item-value workflow, resale research tools, scrap calculator, inventory tracking, and listing generator.</p>
+      <div class="customerAuthBox">
+        <div id="authIdentity" class="action">Checking account...</div>
+        <form id="customerAuthForm">
+          <label for="customerEmail">Email</label>
+          <input id="customerEmail" name="email" type="email" autocomplete="email" required />
+          <label for="customerPassword">Password</label>
+          <input id="customerPassword" name="password" type="password" minlength="8" autocomplete="current-password" required />
+          <div class="grid two">
+            <button type="submit" name="authAction" value="login" class="blue">Sign In</button>
+            <button type="submit" name="authAction" value="signup" class="ghost">Create Account</button>
+          </div>
+          <div id="authStatus" class="tiny"></div>
+        </form>
+        <div id="signedInActions" class="hidden">
+          <button id="paywallLogout" class="ghost">Sign Out</button>
+        </div>
+      </div>
+
       <div class="grid two paywallPlans">
-        <button id="monthlySubscribe" class="green">Loading monthly plan...</button>
-        <button id="yearlySubscribe" class="blue">Loading yearly plan...</button>
+        <button id="monthlySubscribe" class="green" disabled>Loading monthly plan...</button>
+        <button id="yearlySubscribe" class="blue" disabled>Loading yearly plan...</button>
       </div>
       <div id="gateStatus" class="action">Checking subscription...</div>
       <button id="showAdminLogin" class="ghost adminLoginToggle">Admin Login</button>
@@ -163,6 +182,6 @@
     Built for fast storage-unit triage. Asking prices and scoring are estimates; verify comps and local scrap rates before selling.
   </footer>
 
-  <script src="/gate.js?v=7"></script>
+  <script src="/gate.js?v=8"></script>
 </body>
 </html>
