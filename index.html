@@ -86,14 +86,15 @@
 
     <section class="card scanner-card">
       <h2>1. Scan or describe the item</h2>
-      <p class="hint">Take/upload a photo, identify the exact item with Google/Lens, then check name-based resale comps.</p>
+      <p class="hint">Take/upload a photo, let the app identify the item automatically, then check name-based resale comps.</p>
 
       <label class="cameraButton" for="photoInput">📷 Take / Upload Item Photo</label>
       <input id="photoInput" class="fileInput" type="file" accept="image/*" capture="environment" />
       <div id="photoPreview" class="preview hidden"></div>
 
       <div class="grid two">
-        <button class="blue" onclick="openTool('googleLens')">🔎 Identify This Photo</button>
+        <button id="identifyBtn" class="blue" onclick="identifyPhoto()">🔎 Identify Item Automatically</button>
+        <div id="identifyStatus" class="action hidden"></div>
         <button class="blue" onclick="openTool('ebaySold')">🛒 Check eBay Sold Comps</button>
       </div>
 
