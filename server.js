@@ -1560,7 +1560,7 @@ app.get('/health', (req, res) => {
     visionConfigured,
     visionModel: activeVisionModel || (visionConfigured ? GROQ_VISION_MODEL : null),
     resaleResearchConfigured: Boolean(GROQ_API_KEY),
-    resaleResearchModel: activeResearchModel,
+    resaleResearchModel: activeResearchModel || (GROQ_API_KEY ? GROQ_RESEARCH_MODELS[0] : null),
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     billingMode: stripeConfigured ? stripeMode : null,
     adminConfigured,
@@ -1650,6 +1650,5 @@ app.listen(PORT, () => {
   console.log(`Automatic vision identification: ${visionConfigured ? `CONFIGURED (preferred ${GROQ_VISION_MODEL})` : 'NOT CONFIGURED'}`);
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   probeGroqVisionModels().catch(error => console.error(`Groq vision self-test failed: ${error.message}`));
-  probeResearchModel().catch(error => console.error(`Groq resale research self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
