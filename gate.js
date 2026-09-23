@@ -363,11 +363,12 @@ async function handleCustomerAuth(event) {
     if (action === 'signup') {
       const signedIn = await customerSignup(email, password);
       if (!signedIn) {
+        window.scrapAnalytics?.track('signup_success', { confirmation_required: true });
         authStatus.textContent = 'Account created. Check your email to confirm it, then sign in.';
         return;
       }
       authStatus.textContent = 'Account created and signed in.';
-      window.scrapAnalytics?.track('signup_success');
+      window.scrapAnalytics?.track('signup_success', { confirmation_required: false });
     } else {
       await customerLogin(email, password);
       authStatus.textContent = 'Signed in.';
