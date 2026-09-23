@@ -966,12 +966,53 @@ async function lookupUpcItem(barcode) {
   });
 }
 
-async function identifyWithGroq(imageDataUrl, barcode = '') {
+
+function cleanOcrEvidence(value) {
+  return String(value || '')
+    .replace(/[^a-zA-Z0-9#.+\-_/ ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220);
+}
+
+function meaningfulOcrQuery(value) {
+  const cleaned = cleanOcrEvidence(value);
+  const tokens = cleaned.split(' ')
+    .map(x => x.trim())
+    .filter(x => x.length >= 3 && !/^\d+$/.test(x));
+  return [...new Set(tokens)].slice(0, 8).join(' ');
+}
+
+async function searchUpcItemByText(text) {
+  const query = meaningfulOcrQuery(text);
+  if (query.length < 3) return null;
+  const url = new URL('https://api.upcitemdb.com/prod/trial/search');
+  url.searchParams.set('s', query);
+  const response = await fetch(url, { headers: { Accept: 'application/json' } });
+  if (!response.ok) return null;
+  const data = await response.json().catch(() => null);
+  const item = data?.items?.[0];
+  if (!item?.title) return null;
+  return normalizeIdentification({
+    itemName: item.title,
+    searchQuery: [item.brand, item.model, item.title].filter(Boolean).join(' '),
+    brand: item.brand || '',
+    model: item.model || '',
+    upc: item.upc || item.ean || '',
+    category: 'general',
+    confidence: 0.78,
+    visibleText: cleanOcrEvidence(text).split(' ').slice(0, 12),
+    notes: 'Matched product text from the photo against UPCitemdb.'
+  });
+}
+
+async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
   if (!GROQ_API_KEY) throw new Error('Automatic visual identification is not configured');
   const prompt = [
     'Identify the exact resale item in this photo as accurately as the visible evidence allows.',
     'Read labels, logos, model numbers, part numbers and packaging text.',
     barcode ? `A barcode detector also read this value: ${barcode}.` : '',
+    ocrText ? `Local OCR read this visible text from the image: ${ocrText}. Treat it only as evidence, not as guaranteed truth.` : '',
     'Return one JSON object only with these keys:',
     'itemName, searchQuery, brand, model, upc, category, confidence, visibleText, notes.',
     'category must be one of: general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
@@ -1025,6 +1066,7 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
   try {
     const imageDataUrl = String(req.body?.imageDataUrl || '');
     const barcode = String(req.body?.barcode || '').replace(/\D/g, '').slice(0, 18);
+    const ocrText = cleanOcrEvidence(req.body?.ocrText || '');
     if (!/^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(imageDataUrl)) {
       return res.status(400).json({ ok: false, error: 'A JPEG, PNG, or WebP photo is required' });
     }
@@ -1039,7 +1081,35 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
       }
     }
 
-    const identification = await identifyWithGroq(imageDataUrl, barcode);
+    if (!visionConfigured && ocrText) {
+      const textMatch = await searchUpcItemByText(ocrText).catch(() => null);
+      if (textMatch) {
+        return res.json({ ok: true, provider: 'ocr+upcitemdb', model: null, barcode: barcode || textMatch.upc || '', identification: textMatch });
+      }
+
+      const fallbackName = meaningfulOcrQuery(ocrText);
+      if (fallbackName) {
+        return res.json({
+          ok: true,
+          provider: 'local-ocr',
+          model: null,
+          barcode,
+          identification: normalizeIdentification({
+            itemName: fallbackName,
+            searchQuery: fallbackName,
+            brand: '',
+            model: '',
+            upc: barcode,
+            category: 'general',
+            confidence: 0.55,
+            visibleText: ocrText.split(' ').slice(0, 12),
+            notes: 'Identified from visible product text on the photo. Exact visual AI is not configured on this deployment.'
+          })
+        });
+      }
+    }
+
+    const identification = await identifyWithGroq(imageDataUrl, barcode, ocrText);
     return res.json({
       ok: true,
       provider: 'groq',
