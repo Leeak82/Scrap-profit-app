@@ -10,3 +10,10 @@
 .adminLoginForm{margin-top:12px;padding-top:12px;border-top:1px solid rgba(255,255,255,.12)}
 .adminLoginForm input{width:100%;margin-bottom:10px}
 .adminLoginForm button{margin-top:4px}
+
+.customerAuthBox{margin:16px 0;padding:14px;border:1px solid var(--line);border-radius:16px;background:#07131d}
+.customerAuthBox .grid{margin-top:10px}
+.customerAuthBox .ghost{max-width:none}
+.customerAuthBox #authStatus{margin-top:10px}
+#signedInActions{margin-top:10px}
+#signedInActions .ghost{max-width:180px}
