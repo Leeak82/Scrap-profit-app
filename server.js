@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import Stripe from 'stripe';
 import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -19,7 +18,7 @@ const STRIPE_PRICE_MONTHLY = process.env.STRIPE_PRICE_MONTHLY || '';
 const STRIPE_PRICE_YEARLY = process.env.STRIPE_PRICE_YEARLY || '';
 const APP_URL = String(process.env.APP_URL || '').replace(/\/$/, '');
 const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || STRIPE_SECRET_KEY;
-const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
+const stripeConfigured = Boolean(STRIPE_SECRET_KEY);
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
@@ -34,14 +33,30 @@ const providerConfig = {
 
 app.use(cors({ origin: ALLOWED_ORIGIN === '*' ? true : ALLOWED_ORIGIN, credentials: true }));
 
+function verifyStripeSignature(rawBody, header, secret, toleranceSeconds = 300) {
+  if (!header || !secret) return false;
+  const parts = Object.fromEntries(String(header).split(',').map(part => part.split('=')));
+  const timestamp = Number(parts.t || 0);
+  const signature = String(parts.v1 || '');
+  if (!timestamp || !signature) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > toleranceSeconds) return false;
+
+  const payload = `${timestamp}.${rawBody.toString('utf8')}`;
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  if (expected.length !== signature.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+}
+
 app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), (req, res) => {
-  if (!stripe || !STRIPE_WEBHOOK_SECRET) {
+  if (!stripeConfigured || !STRIPE_WEBHOOK_SECRET) {
     return res.status(503).json({ ok: false, error: 'Stripe webhook is not configured' });
   }
 
   try {
-    const signature = req.headers['stripe-signature'];
-    const event = stripe.webhooks.constructEvent(req.body, signature, STRIPE_WEBHOOK_SECRET);
+    if (!verifyStripeSignature(req.body, req.headers['stripe-signature'], STRIPE_WEBHOOK_SECRET)) {
+      return res.status(400).send('Webhook Error: invalid signature');
+    }
+    const event = JSON.parse(req.body.toString('utf8'));
     if (['checkout.session.completed', 'customer.subscription.updated', 'customer.subscription.deleted', 'invoice.payment_failed'].includes(event.type)) {
       console.log(`Stripe webhook: ${event.type}`);
     }
@@ -53,6 +68,30 @@ app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), (req
 
 app.use(express.json({ limit: '2mb' }));
 
+
+
+async function stripeRequest(pathname, { method = 'GET', form = null } = {}) {
+  if (!STRIPE_SECRET_KEY) throw new Error('Stripe is not configured');
+  const headers = {
+    Authorization: `Bearer ${STRIPE_SECRET_KEY}`
+  };
+  let body;
+  if (form) {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    body = new URLSearchParams(form).toString();
+  }
+
+  const response = await fetch(`https://api.stripe.com${pathname}`, {
+    method,
+    headers,
+    body
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error?.message || `Stripe request failed (${response.status})`);
+  }
+  return data;
+}
 
 function parseCookies(req) {
   const header = String(req.headers.cookie || '');
@@ -110,15 +149,15 @@ function subscriptionIsActive(subscription) {
 }
 
 async function loadEntitlement(req) {
-  if (!stripe || !ACCESS_TOKEN_SECRET) return { active: false, reason: 'billing_not_configured' };
+  if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return { active: false, reason: 'billing_not_configured' };
   const sessionId = readAccessSessionId(req);
   if (!sessionId) return { active: false, reason: 'no_access_cookie' };
 
   try {
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const session = await stripeRequest(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
     if (!session.subscription || !session.customer) return { active: false, reason: 'no_subscription' };
     const subscriptionId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
-    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    const subscription = await stripeRequest(`/v1/subscriptions/${encodeURIComponent(subscriptionId)}`);
     if (!subscriptionIsActive(subscription)) {
       return { active: false, reason: subscription.status || 'inactive', session, subscription };
     }
@@ -144,8 +183,8 @@ function requestOrigin(req) {
 }
 
 async function publicPrice(priceId) {
-  if (!stripe || !priceId) return null;
-  const price = await stripe.prices.retrieve(priceId);
+  if (!stripeConfigured || !priceId) return null;
+  const price = await stripeRequest(`/v1/prices/${encodeURIComponent(priceId)}`);
   return {
     id: price.id,
     amount: price.unit_amount,
@@ -177,7 +216,7 @@ app.get('/api/billing/config', async (req, res) => {
     ]);
     res.json({
       ok: true,
-      configured: Boolean(stripe && (monthly || yearly)),
+      configured: Boolean(stripeConfigured && (monthly || yearly)),
       monthly,
       yearly
     });
@@ -188,18 +227,22 @@ app.get('/api/billing/config', async (req, res) => {
 
 app.post('/api/billing/checkout', async (req, res) => {
   try {
-    if (!stripe) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
+    if (!stripeConfigured) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
     const plan = String(req.body?.plan || 'monthly').toLowerCase();
     const price = plan === 'yearly' ? STRIPE_PRICE_YEARLY : STRIPE_PRICE_MONTHLY;
     if (!price) return res.status(503).json({ ok: false, error: `${plan} subscription price is not configured` });
 
     const origin = requestOrigin(req);
-    const session = await stripe.checkout.sessions.create({
-      mode: 'subscription',
-      line_items: [{ price, quantity: 1 }],
-      success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${origin}/?checkout=cancelled`,
-      allow_promotion_codes: true
+    const session = await stripeRequest('/v1/checkout/sessions', {
+      method: 'POST',
+      form: {
+        mode: 'subscription',
+        'line_items[0][price]': price,
+        'line_items[0][quantity]': '1',
+        success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${origin}/?checkout=cancelled`,
+        allow_promotion_codes: 'true'
+      }
     });
 
     res.json({ ok: true, url: session.url });
@@ -210,14 +253,14 @@ app.post('/api/billing/checkout', async (req, res) => {
 
 app.post('/api/billing/activate', async (req, res) => {
   try {
-    if (!stripe || !ACCESS_TOKEN_SECRET) return res.status(503).json({ ok: false, error: 'Billing access is not configured' });
+    if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return res.status(503).json({ ok: false, error: 'Billing access is not configured' });
     const sessionId = String(req.body?.sessionId || '').trim();
     if (!sessionId.startsWith('cs_')) return res.status(400).json({ ok: false, error: 'Invalid checkout session' });
 
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const session = await stripeRequest(`/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
     if (!session.subscription || !session.customer) return res.status(402).json({ ok: false, error: 'Subscription checkout is not complete' });
     const subscriptionId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
-    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    const subscription = await stripeRequest(`/v1/subscriptions/${encodeURIComponent(subscriptionId)}`);
     if (!subscriptionIsActive(subscription)) {
       return res.status(402).json({ ok: false, error: `Subscription is ${subscription.status}` });
     }
@@ -234,7 +277,7 @@ app.get('/api/subscription/status', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({
     ok: true,
-    configured: Boolean(stripe && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
+    configured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     active: entitlement.active,
     plan: entitlement.active ? entitlement.plan : null,
     reason: entitlement.active ? null : entitlement.reason
@@ -243,16 +286,19 @@ app.get('/api/subscription/status', async (req, res) => {
 
 app.post('/api/billing/portal', async (req, res) => {
   try {
-    if (!stripe) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
+    if (!stripeConfigured) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
     const entitlement = await loadEntitlement(req);
     if (!entitlement.active) return res.status(401).json({ ok: false, error: 'Active subscription required' });
 
     const customer = typeof entitlement.session.customer === 'string'
       ? entitlement.session.customer
       : entitlement.session.customer.id;
-    const portal = await stripe.billingPortal.sessions.create({
-      customer,
-      return_url: requestOrigin(req)
+    const portal = await stripeRequest('/v1/billing_portal/sessions', {
+      method: 'POST',
+      form: {
+        customer,
+        return_url: requestOrigin(req)
+      }
     });
     res.json({ ok: true, url: portal.url });
   } catch (error) {
@@ -398,7 +444,7 @@ app.get('/health', (req, res) => {
     version: APP_VERSION,
     providers: providerConfig,
     liveSearchReady: Object.values(providerConfig).some(Boolean),
-    billingConfigured: Boolean(stripe && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY))
+    billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY))
   });
 });
 
@@ -460,6 +506,6 @@ async function providerSelfTest() {
 
 app.listen(PORT, () => {
   console.log(`Value Scanner v${APP_VERSION} running on port ${PORT}`);
-  console.log(`Subscription billing: ${stripe && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
+  console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
