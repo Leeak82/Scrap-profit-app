@@ -151,10 +151,10 @@ async function checkBackend() {
   }
 }
 
-async function prepareLensUpload(file) {
+async function prepareShareImage(file) {
   try {
     const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, 1000 / Math.max(bitmap.width, bitmap.height));
+    const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
     const width = Math.max(1, Math.round(bitmap.width * scale));
     const height = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement('canvas');
@@ -162,15 +162,18 @@ async function prepareLensUpload(file) {
     canvas.height = height;
     canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
     bitmap.close?.();
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.72));
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
     if (!blob) throw new Error('Image conversion failed');
-    return {
-      file: new File([blob], 'lens-upload.jpg', { type: 'image/jpeg' }),
-      dimensions: `${width},${height}`
-    };
+    return new File([blob], 'item-photo.jpg', { type: 'image/jpeg' });
   } catch {
-    return { file, dimensions: '1000,1000' };
+    return file;
   }
+}
+
+function openLensFallback() {
+  const lensUrl = 'https://lens.google.com/';
+  const opened = window.open(lensUrl, '_blank', 'noopener');
+  if (!opened) window.location.href = lensUrl;
 }
 
 async function openGoogleLensPhoto() {
@@ -180,39 +183,26 @@ async function openGoogleLensPhoto() {
   }
 
   window.scrapAnalytics?.track('lens_opened');
-  const targetName = `scrapLens_${Date.now()}`;
-  const targetWindow = window.open('', targetName);
 
   try {
-    const prepared = await prepareLensUpload(selectedPhotoFile);
-    const form = document.createElement('form');
-    form.method = 'POST';
-    form.enctype = 'multipart/form-data';
-    form.action = `https://lens.google.com/upload?ep=fntpubb&st=${Date.now()}&vpw=${window.innerWidth}&vph=${window.innerHeight}&hl=en`;
-    form.target = targetWindow ? targetName : '_self';
-    form.style.display = 'none';
+    const shareFile = await prepareShareImage(selectedPhotoFile);
+    const shareData = {
+      files: [shareFile],
+      title: 'Identify this item',
+      text: 'Identify this exact item from the photo.'
+    };
 
-    const imageInput = document.createElement('input');
-    imageInput.type = 'file';
-    imageInput.name = 'encoded_image';
-    const transfer = new DataTransfer();
-    transfer.items.add(prepared.file);
-    imageInput.files = transfer.files;
+    if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [shareFile] }))) {
+      await navigator.share(shareData);
+      return;
+    }
 
-    const dimensions = document.createElement('input');
-    dimensions.type = 'hidden';
-    dimensions.name = 'processed_image_dimensions';
-    dimensions.value = prepared.dimensions;
-
-    form.append(imageInput, dimensions);
-    document.body.appendChild(form);
-    form.submit();
-    setTimeout(() => form.remove(), 1500);
+    openLensFallback();
+    alert('Your browser cannot hand the photo directly to another app. Google Lens opened instead; tap its image upload button and choose the same photo.');
   } catch (error) {
-    const fallback = 'https://lens.google.com/';
-    if (targetWindow) targetWindow.location.href = fallback;
-    else window.location.href = fallback;
-    alert('Direct photo handoff failed. Google Lens opened in the browser instead.');
+    if (error?.name === 'AbortError') return;
+    openLensFallback();
+    alert('The phone share handoff was unavailable. Google Lens opened instead; tap its image upload button and choose the same photo.');
   }
 }
 
@@ -268,7 +258,7 @@ function handlePhoto(event) {
     <img src="${url}" alt="Selected item photo" />
     <div class="action">
       <b>Photo loaded.</b><br>
-      Tap <b>Identify This Photo with Google Lens</b>. The exact photo is sent to Lens in your browser. Then enter the best item name below; eBay checks use that name.
+      Tap <b>Identify This Photo</b>. On supported phones, the photo opens in the native share sheet so you can send it to Google/Lens without using Google's blocked web-upload endpoint. If sharing is unavailable, Lens opens normally and you can choose the same photo. Then enter the best item name below; eBay checks use that name.
     </div>`;
   buildLinks();
 }
