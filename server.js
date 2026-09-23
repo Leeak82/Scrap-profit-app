@@ -48,8 +48,10 @@ const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || '';
 const GOOGLE_CX = process.env.GOOGLE_CX || '';
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
-const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.6-27b';
+const GROQ_VISION_FALLBACKS = ['qwen/qwen3.6-27b', 'qwen/qwen3.8-27b'];
 const visionConfigured = Boolean(GROQ_API_KEY);
+let activeVisionModel = null;
 
 const providerConfig = {
   serpapi: Boolean(SERPAPI_KEY),
@@ -1006,6 +1008,43 @@ async function searchUpcItemByText(text) {
   });
 }
 
+function groqVisionCandidates() {
+  return [...new Set([GROQ_VISION_MODEL, ...GROQ_VISION_FALLBACKS].filter(Boolean))];
+}
+
+async function groqVisionRequest(model, imageDataUrl, prompt, maxTokens = 600) {
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: imageDataUrl } }
+        ]
+      }],
+      temperature: 0.1,
+      max_completion_tokens: maxTokens,
+      reasoning_effort: 'none',
+      response_format: { type: 'json_object' }
+    })
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data?.error?.message || `Vision identification failed (${response.status})`);
+    error.status = response.status;
+    error.code = data?.error?.code || '';
+    throw error;
+  }
+  return data;
+}
+
 async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
   if (!GROQ_API_KEY) throw new Error('Automatic visual identification is not configured');
   const prompt = [
@@ -1023,43 +1062,46 @@ async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
     'Do not invent a brand, model, UPC, specification, or product variant. Use empty strings when unknown.'
   ].filter(Boolean).join('\n');
 
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${GROQ_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      model: GROQ_VISION_MODEL,
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: prompt },
-          { type: 'image_url', image_url: { url: imageDataUrl } }
-        ]
-      }],
-      temperature: 0.1,
-      max_completion_tokens: 600,
-      reasoning_effort: 'none',
-      response_format: { type: 'json_object' }
-    })
-  });
+  const errors = [];
+  for (const model of groqVisionCandidates()) {
+    try {
+      const data = await groqVisionRequest(model, imageDataUrl, prompt, 600);
+      const content = data?.choices?.[0]?.message?.content;
+      if (!content) throw new Error('Vision model returned no identification');
+      let parsed;
+      try {
+        parsed = JSON.parse(content);
+      } catch {
+        throw new Error('Vision model returned invalid identification data');
+      }
+      const identification = normalizeIdentification(parsed);
+      if (!identification.itemName) throw new Error('Could not identify the item confidently enough');
+      activeVisionModel = model;
+      return { identification, model };
+    } catch (error) {
+      errors.push(`${model}: ${error.message}`);
+      if (![400, 403, 404].includes(Number(error.status || 0))) break;
+    }
+  }
+  throw new Error(errors.join(' | ') || 'No Groq vision model was available');
+}
 
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `Vision identification failed (${response.status})`);
+async function probeGroqVisionModels() {
+  if (!GROQ_API_KEY) return null;
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5eQAAAAASUVORK5CYII=';
+  const prompt = 'Return exactly one JSON object: {"ok":true}';
+  for (const model of groqVisionCandidates()) {
+    try {
+      await groqVisionRequest(model, tinyPng, prompt, 32);
+      activeVisionModel = model;
+      console.log(`Groq vision self-test: PASS (${model})`);
+      return model;
+    } catch (error) {
+      console.warn(`Groq vision self-test: ${model} unavailable - ${error.message}`);
+    }
   }
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error('Vision model returned no identification');
-  let parsed;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    throw new Error('Vision model returned invalid identification data');
-  }
-  const identification = normalizeIdentification(parsed);
-  if (!identification.itemName) throw new Error('Could not identify the item confidently enough');
-  return identification;
+  console.warn('Groq vision self-test: no permitted vision model found');
+  return null;
 }
 
 app.post('/api/identify', requireSubscription, async (req, res) => {
@@ -1109,14 +1151,45 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
       }
     }
 
-    const identification = await identifyWithGroq(imageDataUrl, barcode, ocrText);
-    return res.json({
-      ok: true,
-      provider: 'groq',
-      model: GROQ_VISION_MODEL,
-      barcode: barcode || identification.upc || '',
-      identification
-    });
+    try {
+      const groqResult = await identifyWithGroq(imageDataUrl, barcode, ocrText);
+      const identification = groqResult.identification;
+      return res.json({
+        ok: true,
+        provider: 'groq',
+        model: groqResult.model,
+        barcode: barcode || identification.upc || '',
+        identification
+      });
+    } catch (visionError) {
+      if (ocrText) {
+        const textMatch = await searchUpcItemByText(ocrText).catch(() => null);
+        if (textMatch) {
+          return res.json({ ok: true, provider: 'ocr+upcitemdb', model: null, barcode: barcode || textMatch.upc || '', identification: textMatch });
+        }
+        const fallbackName = meaningfulOcrQuery(ocrText);
+        if (fallbackName) {
+          return res.json({
+            ok: true,
+            provider: 'local-ocr',
+            model: null,
+            barcode,
+            identification: normalizeIdentification({
+              itemName: fallbackName,
+              searchQuery: fallbackName,
+              brand: '',
+              model: '',
+              upc: barcode,
+              category: 'general',
+              confidence: 0.55,
+              visibleText: ocrText.split(' ').slice(0, 12),
+              notes: 'Cloud vision was unavailable, so identification used visible product text from the photo.'
+            })
+          });
+        }
+      }
+      throw visionError;
+    }
   } catch (error) {
     const status = !visionConfigured ? 503 : 502;
     res.status(status).json({ ok: false, error: error.message, visionConfigured });
@@ -1130,7 +1203,7 @@ app.get('/health', (req, res) => {
     providers: providerConfig,
     liveSearchReady: Object.values(providerConfig).some(Boolean),
     visionConfigured,
-    visionModel: visionConfigured ? GROQ_VISION_MODEL : null,
+    visionModel: activeVisionModel || (visionConfigured ? GROQ_VISION_MODEL : null),
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     billingMode: stripeConfigured ? stripeMode : null,
     adminConfigured,
@@ -1217,7 +1290,8 @@ app.listen(PORT, () => {
   console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? `CONFIGURED (${stripeMode})` : 'NOT CONFIGURED'}`);
   console.log(`Admin login: ${adminConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   console.log(`Customer accounts: ${supabaseConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
-  console.log(`Automatic vision identification: ${visionConfigured ? `CONFIGURED (${GROQ_VISION_MODEL})` : 'NOT CONFIGURED'}`);
+  console.log(`Automatic vision identification: ${visionConfigured ? `CONFIGURED (preferred ${GROQ_VISION_MODEL})` : 'NOT CONFIGURED'}`);
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
+  probeGroqVisionModels().catch(error => console.error(`Groq vision self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
