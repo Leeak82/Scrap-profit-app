@@ -7,8 +7,6 @@ let selectedPhotoUrl = '';
 let lastResearch = null;
 let generatedListing = null;
 let lastIdentification = null;
-let localMobileNetPromise = null;
-const loadedExternalScripts = new Map();
 
 function cloudAccount() {
   const account = window.scrapAccount || {};
@@ -245,101 +243,25 @@ async function detectVisibleText(file) {
 }
 
 
-function loadExternalScript(src, readyCheck) {
-  if (readyCheck?.()) return Promise.resolve();
-  if (loadedExternalScripts.has(src)) return loadedExternalScripts.get(src);
-  const promise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = src;
-    script.async = true;
-    script.onload = () => readyCheck?.() ? resolve() : reject(new Error('Loaded script did not initialize'));
-    script.onerror = () => reject(new Error('Could not load device vision library'));
-    document.head.appendChild(script);
-  });
-  loadedExternalScripts.set(src, promise);
-  return promise;
-}
-
-async function loadLocalMobileNet() {
-  if (localMobileNetPromise) return localMobileNetPromise;
-  localMobileNetPromise = (async () => {
-    await loadExternalScript(
-      'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js',
-      () => Boolean(window.tf)
-    );
-    await loadExternalScript(
-      'https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js',
-      () => Boolean(window.mobilenet)
-    );
-    try {
-      if (window.tf?.setBackend) {
-        await window.tf.setBackend('webgl').catch(() => window.tf.setBackend('cpu'));
-        await window.tf.ready();
-      }
-    } catch {}
-    return window.mobilenet.load({ version: 2, alpha: 0.5 });
-  })().catch(error => {
-    localMobileNetPromise = null;
-    throw error;
-  });
-  return localMobileNetPromise;
-}
-
-async function imageElementForFile(file) {
-  const url = URL.createObjectURL(file);
-  try {
-    const img = new Image();
-    img.decoding = 'async';
-    img.src = url;
-    if (img.decode) await img.decode();
-    else await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = reject;
-    });
-    return img;
-  } finally {
-    // Keep object URL alive through decode; classification receives decoded pixels.
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-  }
-}
-
-async function localVisualLabels(file) {
-  try {
-    const [model, img] = await Promise.all([
-      loadLocalMobileNet(),
-      imageElementForFile(file)
-    ]);
-    const predictions = await model.classify(img, 6);
-    return (predictions || [])
-      .filter(x => Number(x.probability || 0) >= 0.04)
-      .flatMap(x => String(x.className || '').split(','))
-      .map(x => x.trim())
-      .filter(Boolean)
-      .slice(0, 10);
-  } catch {
-    return [];
-  }
-}
-
 async function fallbackIdentifyPhoto(file, initialOcr = '', ongoingOcrPromise = null) {
-  setIdentifyStatus('<b>Cloud vision is busy.</b><br>Using on-device visual recognition and live search instead…');
+  setIdentifyStatus('<b>Cloud vision is busy.</b><br>Switching to the server fallback so the scan can keep going…');
 
-  const [localLabels, deeperOcr] = await Promise.all([
-    timeoutValue(localVisualLabels(file), 12000, []),
-    initialOcr
-      ? Promise.resolve(initialOcr)
-      : timeoutValue(ongoingOcrPromise || detectVisibleText(file), 9000, '')
-  ]);
+  const imageDataUrl = await fileToDataUrl(file);
+  const deeperOcr = initialOcr || await timeoutValue(
+    ongoingOcrPromise || detectVisibleText(file),
+    5000,
+    ''
+  );
 
   const response = await fetch('/api/identify/fallback', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ocrText: deeperOcr || initialOcr || '', localLabels })
+    body: JSON.stringify({ imageDataUrl, ocrText: deeperOcr || initialOcr || '' })
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.ok) {
-    throw new Error(data.error || 'Device fallback could not identify this item');
+    throw new Error(data.error || 'Server fallback could not identify this item');
   }
   return data;
 }
@@ -389,7 +311,7 @@ function safeSourceUrl(value) {
 function friendlyWorkflowError(message = '') {
   const text = String(message || '');
   if (/rate limit|tokens per day|TPD|try again in/i.test(text)) {
-    return 'Cloud vision is temporarily at its limit and the device fallback could not finish this photo. Try another angle with the logo or model label visible.';
+    return 'Cloud vision is temporarily at its limit and the server fallback could not resolve this photo. Try another angle with the logo or model label visible.';
   }
   if (/fallback web search returned no results|Fallback search failed/i.test(text)) {
     return 'Current web comps are temporarily unavailable for this item. Try a broader item name or retry shortly.';
