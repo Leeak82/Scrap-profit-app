@@ -19,6 +19,7 @@ const APP_URL = String(process.env.APP_URL || '').replace(/\/$/, '');
 const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || STRIPE_SECRET_KEY;
 const stripeConfigured = Boolean(STRIPE_SECRET_KEY);
 const stripeMode = STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : STRIPE_SECRET_KEY.startsWith('sk_test_') ? 'test' : 'unknown';
+const STRIPE_CURRENCY = String(process.env.STRIPE_CURRENCY || 'usd').toLowerCase();
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
@@ -162,8 +163,18 @@ async function loadEntitlement(req) {
       return { active: false, reason: subscription.status || 'inactive', session, subscription };
     }
 
-    const priceId = subscription.items?.data?.[0]?.price?.id || '';
-    const plan = priceId === STRIPE_PRICE_YEARLY ? 'yearly' : priceId === STRIPE_PRICE_MONTHLY ? 'monthly' : 'subscriber';
+    const subscriptionPrice = subscription.items?.data?.[0]?.price || {};
+    const priceId = subscriptionPrice.id || '';
+    const interval = subscriptionPrice.recurring?.interval || '';
+    const plan = interval === 'year'
+      ? 'yearly'
+      : interval === 'month'
+        ? 'monthly'
+        : priceId === STRIPE_PRICE_YEARLY
+          ? 'yearly'
+          : priceId === STRIPE_PRICE_MONTHLY
+            ? 'monthly'
+            : 'subscriber';
     return { active: true, session, subscription, plan };
   } catch (error) {
     console.warn(`Entitlement check failed: ${error.message}`);
@@ -191,15 +202,40 @@ function requestOrigin(req) {
   }
 }
 
-async function publicPrice(priceId) {
-  if (!stripeConfigured || !priceId) return null;
-  const price = await stripeRequest(`/v1/prices/${encodeURIComponent(priceId)}`);
+function numericPlanAmount(rawValue) {
+  const raw = String(rawValue || '').trim();
+  if (!raw || raw.startsWith('price_')) return null;
+  const cleaned = raw.replace(/[^0-9.]/g, '');
+  const dollars = Number(cleaned);
+  if (!Number.isFinite(dollars) || dollars <= 0) return null;
+  return Math.round(dollars * 100);
+}
+
+async function publicPlan(rawValue, interval) {
+  const raw = String(rawValue || '').trim();
+  if (!stripeConfigured || !raw) return null;
+
+  if (raw.startsWith('price_')) {
+    const price = await stripeRequest(`/v1/prices/${encodeURIComponent(raw)}`);
+    return {
+      id: price.id,
+      amount: price.unit_amount,
+      currency: price.currency,
+      interval: price.recurring?.interval || interval,
+      intervalCount: price.recurring?.interval_count || 1,
+      source: 'price_id'
+    };
+  }
+
+  const amount = numericPlanAmount(raw);
+  if (!amount) return null;
   return {
-    id: price.id,
-    amount: price.unit_amount,
-    currency: price.currency,
-    interval: price.recurring?.interval || null,
-    intervalCount: price.recurring?.interval_count || 1
+    id: null,
+    amount,
+    currency: STRIPE_CURRENCY,
+    interval,
+    intervalCount: 1,
+    source: 'inline'
   };
 }
 
@@ -220,8 +256,8 @@ app.get('/app.js', requireSubscription, (req, res) => {
 app.get('/api/billing/config', async (req, res) => {
   try {
     const [monthly, yearly] = await Promise.all([
-      publicPrice(STRIPE_PRICE_MONTHLY),
-      publicPrice(STRIPE_PRICE_YEARLY)
+      publicPlan(STRIPE_PRICE_MONTHLY, 'month'),
+      publicPlan(STRIPE_PRICE_YEARLY, 'year')
     ]);
     res.json({
       ok: true,
@@ -239,20 +275,32 @@ app.post('/api/billing/checkout', async (req, res) => {
   try {
     if (!stripeConfigured) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
     const plan = String(req.body?.plan || 'monthly').toLowerCase();
-    const price = plan === 'yearly' ? STRIPE_PRICE_YEARLY : STRIPE_PRICE_MONTHLY;
+    const rawPrice = plan === 'yearly' ? STRIPE_PRICE_YEARLY : STRIPE_PRICE_MONTHLY;
+    const interval = plan === 'yearly' ? 'year' : 'month';
+    const price = await publicPlan(rawPrice, interval);
     if (!price) return res.status(503).json({ ok: false, error: `${plan} subscription price is not configured` });
 
     const origin = requestOrigin(req);
+    const form = {
+      mode: 'subscription',
+      'line_items[0][quantity]': '1',
+      success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/?checkout=cancelled`,
+      allow_promotion_codes: 'true'
+    };
+
+    if (price.source === 'price_id') {
+      form['line_items[0][price]'] = price.id;
+    } else {
+      form['line_items[0][price_data][currency]'] = price.currency;
+      form['line_items[0][price_data][unit_amount]'] = String(price.amount);
+      form['line_items[0][price_data][recurring][interval]'] = price.interval;
+      form['line_items[0][price_data][product_data][name]'] = `Scrap App AI ${plan === 'yearly' ? 'Yearly' : 'Monthly'}`;
+    }
+
     const session = await stripeRequest('/v1/checkout/sessions', {
       method: 'POST',
-      form: {
-        mode: 'subscription',
-        'line_items[0][price]': price,
-        'line_items[0][quantity]': '1',
-        success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${origin}/?checkout=cancelled`,
-        allow_promotion_codes: 'true'
-      }
+      form
     });
 
     res.json({ ok: true, url: session.url });
@@ -522,8 +570,8 @@ async function billingSelfTest() {
   }
   try {
     const [monthly, yearly] = await Promise.all([
-      publicPrice(STRIPE_PRICE_MONTHLY),
-      publicPrice(STRIPE_PRICE_YEARLY)
+      publicPlan(STRIPE_PRICE_MONTHLY, 'month'),
+      publicPlan(STRIPE_PRICE_YEARLY, 'year')
     ]);
     const summarize = price => price ? `${(price.amount / 100).toFixed(2)} ${String(price.currency).toUpperCase()}/${price.interval || 'once'}` : 'not configured';
     console.log(`Billing self-test: PASS (${stripeMode}) monthly=${summarize(monthly)} yearly=${summarize(yearly)}`);
