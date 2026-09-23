@@ -169,6 +169,7 @@ async function activateCheckoutReturn() {
       method: 'POST',
       body: JSON.stringify({ sessionId })
     });
+    window.scrapAnalytics?.track('subscription_activated', { source: 'stripe_return' });
     history.replaceState({}, '', location.pathname);
     return;
   }
@@ -190,6 +191,51 @@ function loadProtectedApp() {
   document.body.appendChild(script);
 }
 
+function analyticsNumber(value) {
+  return new Intl.NumberFormat().format(Number(value || 0));
+}
+
+function renderAdminAnalytics(summary) {
+  const totals = summary?.totals || {};
+  const target = document.getElementById('analyticsSummary');
+  const detail = document.getElementById('analyticsDetail');
+  if (!target || !detail) return;
+
+  const cards = [
+    ['Visitors', totals.unique_visitors],
+    ['Page views', totals.page_views],
+    ['Signups', totals.signups],
+    ['Checkout starts', totals.checkout_started],
+    ['Subscriptions', totals.subscriptions],
+    ['Photo uploads', totals.photo_uploads],
+    ['Lens opens', totals.lens_opens],
+    ['eBay sold checks', totals.ebay_sold_opens],
+    ['Value analyses', totals.value_analyses],
+    ['Items saved', totals.items_saved]
+  ];
+
+  target.innerHTML = cards.map(([label, value]) =>
+    `<div class="metricCard"><span>${label}</span><b>${analyticsNumber(value)}</b></div>`
+  ).join('');
+
+  const platforms = Array.isArray(summary?.platforms) ? summary.platforms : [];
+  const platformText = platforms.length
+    ? platforms.map(x => `${x.platform}: ${analyticsNumber(x.events)}`).join(' • ')
+    : 'No platform activity yet.';
+  detail.innerHTML = `<b>Last ${summary?.days || 7} days</b><br><span class="tiny">${platformText}</span>`;
+}
+
+async function loadAdminAnalytics(days = 7) {
+  const status = document.getElementById('analyticsDetail');
+  if (status) status.textContent = 'Loading analytics...';
+  try {
+    const data = await requestJson(`/api/admin/analytics?days=${encodeURIComponent(days)}`);
+    renderAdminAnalytics(data.summary);
+  } catch (error) {
+    if (status) status.textContent = `Analytics error: ${error.message}`;
+  }
+}
+
 async function showSubscriber(plan, isAdmin = false) {
   currentIsAdmin = Boolean(isAdmin);
   gate.classList.add('hidden');
@@ -202,6 +248,9 @@ async function showSubscriber(plan, isAdmin = false) {
   document.getElementById('accountPlan').textContent = label;
   document.getElementById('manageBilling').textContent = currentIsAdmin ? 'Admin Logout' : 'Manage Billing';
   logoutAccountButton.classList.toggle('hidden', currentIsAdmin);
+  const analyticsCard = document.getElementById('adminAnalyticsCard');
+  if (analyticsCard) analyticsCard.classList.toggle('hidden', !currentIsAdmin);
+  if (currentIsAdmin) loadAdminAnalytics(Number(document.getElementById('analyticsDays')?.value || 7));
 
   if (!currentIsAdmin) {
     await requestJson('/api/access/activate', { method: 'POST', body: '{}' });
@@ -250,6 +299,7 @@ async function subscribe(plan) {
     return;
   }
   gateStatus.textContent = 'Opening secure checkout...';
+  window.scrapAnalytics?.track('checkout_started', { plan });
   try {
     const data = await requestJson('/api/billing/checkout', {
       method: 'POST',
@@ -317,9 +367,11 @@ async function handleCustomerAuth(event) {
         return;
       }
       authStatus.textContent = 'Account created and signed in.';
+      window.scrapAnalytics?.track('signup_success');
     } else {
       await customerLogin(email, password);
       authStatus.textContent = 'Signed in.';
+      window.scrapAnalytics?.track('login_success');
     }
 
     const status = await requestJson('/api/subscription/status');
@@ -342,6 +394,12 @@ customerAuthForm.addEventListener('submit', handleCustomerAuth);
 document.getElementById('manageBilling').addEventListener('click', manageBilling);
 logoutAccountButton.addEventListener('click', customerLogout);
 document.getElementById('paywallLogout').addEventListener('click', customerLogout);
+document.getElementById('refreshAnalytics')?.addEventListener('click', () => {
+  loadAdminAnalytics(Number(document.getElementById('analyticsDays')?.value || 7));
+});
+document.getElementById('analyticsDays')?.addEventListener('change', event => {
+  loadAdminAnalytics(Number(event.target.value || 7));
+});
 
 (async function boot() {
   await clearLegacyOfflineAccess();
