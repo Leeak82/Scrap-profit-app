@@ -263,11 +263,10 @@ async function identifyPhoto() {
 
   try {
     const prepared = await prepareIdentificationImage(selectedPhotoFile);
-    const hasCloudVision = await visionAvailability();
     const [imageDataUrl, barcode, ocrText] = await Promise.all([
       fileToDataUrl(prepared),
       detectBarcode(prepared),
-      hasCloudVision ? Promise.resolve('') : detectVisibleText(prepared)
+      detectVisibleText(prepared)
     ]);
 
     const response = await fetch('/api/identify', {
