@@ -179,6 +179,7 @@ async function openGoogleLensPhoto() {
     return;
   }
 
+  window.scrapAnalytics?.track('lens_opened');
   const targetName = `scrapLens_${Date.now()}`;
   const targetWindow = window.open('', targetName);
 
@@ -223,6 +224,7 @@ function openTool(type) {
 
   const q = safeQuery();
   const resolvedType = type === 'ebayImage' ? 'ebaySold' : type;
+  if (resolvedType === 'ebaySold') window.scrapAnalytics?.track('ebay_sold_opened');
   const queryRequired = new Set([
     'ebaySold', 'ebayActive', 'googleShopping', 'amazon',
     'facebook', 'offerup', 'worthpoint', 'images', 'parts'
@@ -256,6 +258,9 @@ function handlePhoto(event) {
   selectedPhotoName = file.name;
   selectedPhotoFile = file;
   currentItem = null;
+  window.scrapAnalytics?.track('photo_uploaded', {
+    type: String(file.type || 'unknown').slice(0, 40)
+  });
   if (els('itemName')) els('itemName').value = '';
   const url = URL.createObjectURL(file);
   box.classList.remove('hidden');
@@ -414,6 +419,7 @@ function analyze() {
   const post = listingText(item, category, fastPrice, fairPrice);
 
   currentItem = { item, category, low, high, fairPrice, fastPrice, floorPrice, holdPrice, score, photo: selectedPhotoName, listingText: post, created: new Date().toLocaleString() };
+  window.scrapAnalytics?.track('value_analyzed', { category });
   els('result').innerHTML = `
     <h2>2. Result</h2>
     <div class="priceBig">List at $${fastPrice}</div>
@@ -451,6 +457,7 @@ async function saveItem() {
       localStorage.setItem('valueScannerInventory', JSON.stringify(inv));
     }
     await renderInventory();
+    window.scrapAnalytics?.track('item_saved', { category: currentItem.category });
   } catch (error) {
     alert(`Save failed: ${error.message}`);
   }
