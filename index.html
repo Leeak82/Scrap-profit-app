@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#071018" />
   <title>Scrap App AI</title>
   <link rel="manifest" href="manifest.json?v=6" />
-  <link rel="stylesheet" href="style.css?v=10" />
+  <link rel="stylesheet" href="style.css?v=11" />
 </head>
 <body>
   <header class="hero">
@@ -86,7 +86,7 @@
 
     <section class="card scanner-card">
       <h2>1. Scan or describe the item</h2>
-      <p class="hint">Take/upload a photo, then let the app identify it, research current comps, price it, and build the listing.</p>
+      <p class="hint">Take/upload a photo. The app identifies and verifies it first; you can also edit the item name and run current comps directly.</p>
 
       <label class="cameraButton" for="photoInput">📷 Take / Upload Item Photo</label>
       <input id="photoInput" class="fileInput" type="file" accept="image/*" capture="environment" />
@@ -112,6 +112,9 @@
         <option value="jewelry">Jewelry / watches</option>
         <option value="scrap">Scrap metal</option>
       </select>
+
+      <button id="checkCompsBtn" class="blue" type="button" onclick="checkCurrentComps()">💰 Check Current Comps</button>
+      <p class="tiny">Uses the exact item name above. Edit the name first if the photo identification needs correction.</p>
 
       <div class="grid two">
         <div>
@@ -204,6 +207,6 @@
   </footer>
 
   <script src="/analytics.js?v=1"></script>
-  <script src="/gate.js?v=11"></script>
+  <script src="/gate.js?v=12"></script>
 </body>
 </html>
