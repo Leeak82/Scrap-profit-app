@@ -157,7 +157,7 @@ async function checkBackend() {
 async function prepareIdentificationImage(file) {
   try {
     const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
+    const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
     const width = Math.max(1, Math.round(bitmap.width * scale));
     const height = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement('canvas');
@@ -165,7 +165,7 @@ async function prepareIdentificationImage(file) {
     canvas.height = height;
     canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
     bitmap.close?.();
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.78));
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
     if (!blob) throw new Error('Image conversion failed');
     return new File([blob], 'item-photo.jpg', { type: 'image/jpeg' });
   } catch {
@@ -233,6 +233,17 @@ async function detectVisibleText(file) {
   } catch {
     return '';
   }
+}
+
+function timeoutValue(promise, ms, fallback = '') {
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise(resolve => setTimeout(() => resolve(fallback), ms))
+  ]);
+}
+
+async function bestEffortOcr(file) {
+  return timeoutValue(detectVisibleText(file), 2500, '');
 }
 
 async function visionAvailability() {
@@ -330,7 +341,7 @@ async function autoResearchItem(identified) {
   } catch (error) {
     if (box) {
       box.className = 'action warningBox';
-      box.innerHTML = `<b>Live market research could not finish.</b><br>${escapeHtml(error.message)}<br><small>The item identification and local OCR are still available.</small>`;
+      box.innerHTML = `<b>Live market research could not finish.</b><br>${escapeHtml(error.message)}<br><small>The verified identity step is still available; OCR is only supporting evidence.</small>`;
     }
     analyze();
   }
@@ -365,14 +376,14 @@ async function identifyPhoto() {
 
   const button = els('identifyBtn');
   if (button) button.disabled = true;
-  setIdentifyStatus('<b>Identifying item…</b><br>Reading the photo, labels, model numbers, and barcode automatically.');
+  setIdentifyStatus('<b>Identifying item…</b><br>Analyzing the actual photo, reading visible markings, and verifying the result against live web evidence.');
 
   try {
     const prepared = await prepareIdentificationImage(selectedPhotoFile);
     const [imageDataUrl, barcode, ocrText] = await Promise.all([
       fileToDataUrl(prepared),
       detectBarcode(prepared),
-      detectVisibleText(prepared)
+      bestEffortOcr(prepared)
     ]);
 
     const response = await fetch('/api/identify', {
@@ -406,8 +417,26 @@ async function identifyPhoto() {
       Number.isFinite(Number(identified.confidence)) ? `Confidence: <b>${Math.round(Number(identified.confidence) * 100)}%</b>` : ''
     ].filter(Boolean);
 
+    const sourceLinks = (identified.evidenceSources || []).slice(0, 3).map(source => {
+      const url = safeSourceUrl(source.url);
+      const label = escapeHtml(source.title || 'Verification source');
+      return url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${label}</a>` : label;
+    }).join(' • ');
+
+    if (!identified.verified) {
+      setIdentifyStatus(
+        `<b>Unverified candidate:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>Pricing and listing generation were stopped because the identity was not verified.</small>`,
+        true
+      );
+      if (els('researchStatus')) {
+        els('researchStatus').className = 'action warningBox';
+        els('researchStatus').innerHTML = '<b>Pricing paused.</b><br>The app will not price or build a listing from an unverified product guess.';
+      }
+      return;
+    }
+
     setIdentifyStatus(
-      `<b>Identified:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}<br><small>Now researching current comps and building the listing automatically.</small>`
+      `<b>Verified:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>Identity verified. Researching current comps and building the listing.</small>`
     );
     await autoResearchItem(identified);
   } catch (error) {
