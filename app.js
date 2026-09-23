@@ -2,6 +2,7 @@ const els = id => document.getElementById(id);
 let currentItem = null;
 let deferredPrompt = null;
 let selectedPhotoName = '';
+let selectedPhotoFile = null;
 
 function cloudAccount() {
   const account = window.scrapAccount || {};
@@ -86,8 +87,12 @@ function money(n) {
   return `$${Number(n || 0).toFixed(0)}`;
 }
 
+function itemNameValue() {
+  return els('itemName')?.value.trim() || '';
+}
+
 function safeQuery() {
-  return encodeURIComponent(els('itemName').value.trim() || 'storage unit find');
+  return encodeURIComponent(itemNameValue());
 }
 
 function defaultApiBase() {
@@ -146,12 +151,89 @@ async function checkBackend() {
   }
 }
 
+async function prepareLensUpload(file) {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1000 / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
+    bitmap.close?.();
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.72));
+    if (!blob) throw new Error('Image conversion failed');
+    return {
+      file: new File([blob], 'lens-upload.jpg', { type: 'image/jpeg' }),
+      dimensions: `${width},${height}`
+    };
+  } catch {
+    return { file, dimensions: '1000,1000' };
+  }
+}
+
+async function openGoogleLensPhoto() {
+  if (!selectedPhotoFile) {
+    alert('Take or upload a photo first.');
+    return;
+  }
+
+  const targetName = `scrapLens_${Date.now()}`;
+  const targetWindow = window.open('', targetName);
+
+  try {
+    const prepared = await prepareLensUpload(selectedPhotoFile);
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.enctype = 'multipart/form-data';
+    form.action = `https://lens.google.com/upload?ep=fntpubb&st=${Date.now()}&vpw=${window.innerWidth}&vph=${window.innerHeight}&hl=en`;
+    form.target = targetWindow ? targetName : '_self';
+    form.style.display = 'none';
+
+    const imageInput = document.createElement('input');
+    imageInput.type = 'file';
+    imageInput.name = 'encoded_image';
+    const transfer = new DataTransfer();
+    transfer.items.add(prepared.file);
+    imageInput.files = transfer.files;
+
+    const dimensions = document.createElement('input');
+    dimensions.type = 'hidden';
+    dimensions.name = 'processed_image_dimensions';
+    dimensions.value = prepared.dimensions;
+
+    form.append(imageInput, dimensions);
+    document.body.appendChild(form);
+    form.submit();
+    setTimeout(() => form.remove(), 1500);
+  } catch (error) {
+    const fallback = 'https://lens.google.com/';
+    if (targetWindow) targetWindow.location.href = fallback;
+    else window.location.href = fallback;
+    alert('Direct photo handoff failed. Google Lens opened in the browser instead.');
+  }
+}
+
 function openTool(type) {
+  if (type === 'googleLens' || type === 'googleApp') {
+    openGoogleLensPhoto();
+    return;
+  }
+
   const q = safeQuery();
+  const resolvedType = type === 'ebayImage' ? 'ebaySold' : type;
+  const queryRequired = new Set([
+    'ebaySold', 'ebayActive', 'googleShopping', 'amazon',
+    'facebook', 'offerup', 'worthpoint', 'images', 'parts'
+  ]);
+
+  if (queryRequired.has(resolvedType) && !q) {
+    alert('Identify the photo first, then enter the item name. Marketplace searches now use that exact name instead of a generic guess.');
+    return;
+  }
+
   const urls = {
-    googleApp: `intent://lens.google/#Intent;scheme=https;package=com.google.android.googlequicksearchbox;end`,
-    googleFallback: `https://www.google.com/search?udm=2&q=${q}`,
-    ebayImage: 'https://www.ebay.com/b/Visual-Search/bn_7115801858',
     ebaySold: `https://www.ebay.com/sch/i.html?_nkw=${q}&LH_Sold=1&LH_Complete=1`,
     ebayActive: `https://www.ebay.com/sch/i.html?_nkw=${q}`,
     googleShopping: `https://www.google.com/search?tbm=shop&q=${q}`,
@@ -161,17 +243,10 @@ function openTool(type) {
     worthpoint: `https://www.google.com/search?q=${q}+worthpoint+sold`,
     images: `https://www.google.com/search?udm=2&q=${q}`,
     parts: `https://www.google.com/search?q=${q}+part+number+value+sold`,
-    maps: `https://www.google.com/maps/search/resale+shop+scrap+yard+near+me`
+    maps: 'https://www.google.com/maps/search/resale+shop+scrap+yard+near+me'
   };
 
-  if (type === 'googleApp') {
-    const opened = window.open(urls.googleApp, '_blank');
-    setTimeout(() => {
-      if (!opened || opened.closed) window.open(urls.googleFallback, '_blank');
-    }, 700);
-    return;
-  }
-  window.open(urls[type], '_blank');
+  window.open(urls[resolvedType], '_blank', 'noopener');
 }
 
 function handlePhoto(event) {
@@ -179,15 +254,18 @@ function handlePhoto(event) {
   const box = els('photoPreview');
   if (!file) return;
   selectedPhotoName = file.name;
+  selectedPhotoFile = file;
   currentItem = null;
+  if (els('itemName')) els('itemName').value = '';
   const url = URL.createObjectURL(file);
   box.classList.remove('hidden');
   box.innerHTML = `
     <img src="${url}" alt="Selected item photo" />
-    <div class="action warningBox">
+    <div class="action">
       <b>Photo loaded.</b><br>
-      Use Lens/eBay image search to identify it, then enter the item name and check realistic resale comps.
+      Tap <b>Identify This Photo with Google Lens</b>. The exact photo is sent to Lens in your browser. Then enter the best item name below; eBay checks use that name.
     </div>`;
+  buildLinks();
 }
 
 function buildLinks() {
