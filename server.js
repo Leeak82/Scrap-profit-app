@@ -18,6 +18,7 @@ const STRIPE_PRICE_YEARLY = process.env.STRIPE_PRICE_YEARLY || '';
 const APP_URL = String(process.env.APP_URL || '').replace(/\/$/, '');
 const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || STRIPE_SECRET_KEY;
 const stripeConfigured = Boolean(STRIPE_SECRET_KEY);
+const stripeMode = STRIPE_SECRET_KEY.startsWith('sk_live_') ? 'live' : STRIPE_SECRET_KEY.startsWith('sk_test_') ? 'test' : 'unknown';
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
@@ -225,6 +226,7 @@ app.get('/api/billing/config', async (req, res) => {
     res.json({
       ok: true,
       configured: Boolean(stripeConfigured && (monthly || yearly)),
+      mode: stripeConfigured ? stripeMode : null,
       monthly,
       yearly
     });
@@ -452,7 +454,8 @@ app.get('/health', (req, res) => {
     version: APP_VERSION,
     providers: providerConfig,
     liveSearchReady: Object.values(providerConfig).some(Boolean),
-    billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY))
+    billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
+    billingMode: stripeConfigured ? stripeMode : null
   });
 });
 
@@ -512,8 +515,26 @@ async function providerSelfTest() {
   }
 }
 
+async function billingSelfTest() {
+  if (!stripeConfigured) {
+    console.log('Billing self-test: skipped (Stripe secret key missing)');
+    return;
+  }
+  try {
+    const [monthly, yearly] = await Promise.all([
+      publicPrice(STRIPE_PRICE_MONTHLY),
+      publicPrice(STRIPE_PRICE_YEARLY)
+    ]);
+    const summarize = price => price ? `${(price.amount / 100).toFixed(2)} ${String(price.currency).toUpperCase()}/${price.interval || 'once'}` : 'not configured';
+    console.log(`Billing self-test: PASS (${stripeMode}) monthly=${summarize(monthly)} yearly=${summarize(yearly)}`);
+  } catch (error) {
+    console.error(`Billing self-test: FAIL - ${error.message}`);
+  }
+}
+
 app.listen(PORT, () => {
   console.log(`Value Scanner v${APP_VERSION} running on port ${PORT}`);
-  console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
+  console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? `CONFIGURED (${stripeMode})` : 'NOT CONFIGURED'}`);
+  billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
