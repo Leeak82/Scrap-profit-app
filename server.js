@@ -48,10 +48,13 @@ const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || '';
 const GOOGLE_CX = process.env.GOOGLE_CX || '';
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || GOOGLE_API_KEY || '';
+const GEMINI_VISION_MODEL = process.env.GEMINI_VISION_MODEL || 'gemini-3.8-flash';
 const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
 const GROQ_VISION_FALLBACKS = ['qwen/qwen3.8-27b'];
 const visionConfigured = Boolean(GROQ_API_KEY);
 let activeVisionModel = null;
+let localImageClassifierPromise = null;
 
 const providerConfig = {
   serpapi: Boolean(SERPAPI_KEY),
@@ -1725,6 +1728,108 @@ async function verifyIdentityCandidate(candidate, ocrText = '') {
 }
 
 
+
+async function getLocalImageClassifier() {
+  if (localImageClassifierPromise) return localImageClassifierPromise;
+  localImageClassifierPromise = (async () => {
+    const { pipeline } = await import('@huggingface/transformers');
+    return pipeline(
+      'image-classification',
+      'onnx-community/mobilenet_v2_1.0_224',
+      { dtype: 'q8' }
+    );
+  })().catch(error => {
+    localImageClassifierPromise = null;
+    throw error;
+  });
+  return localImageClassifierPromise;
+}
+
+async function classifyImageOnServer(imageDataUrl) {
+  const match = String(imageDataUrl || '').match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,(.+)$/i);
+  if (!match) return [];
+  try {
+    const [, mimeType, base64] = match;
+    const { RawImage } = await import('@huggingface/transformers');
+    const classifier = await getLocalImageClassifier();
+    const blob = new Blob([Buffer.from(base64, 'base64')], { type: mimeType });
+    const image = await RawImage.fromBlob(blob);
+    const output = await Promise.race([
+      classifier(image, { top_k: 7 }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Local image classifier timed out')), 18000))
+    ]);
+    return (Array.isArray(output) ? output : [])
+      .filter(x => Number(x?.score || 0) >= 0.03)
+      .map(x => String(x?.label || '').trim())
+      .filter(Boolean)
+      .slice(0, 10);
+  } catch (error) {
+    console.warn(`Local image classifier unavailable: ${error.message}`);
+    return [];
+  }
+}
+
+async function identifyWithGemini(imageDataUrl, ocrText = '') {
+  if (!GEMINI_API_KEY) return null;
+  const match = String(imageDataUrl || '').match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,(.+)$/i);
+  if (!match) return null;
+  const [, mimeType, base64] = match;
+
+  const prompt = [
+    'Identify this physical resale item as accurately as possible.',
+    'Read visible brand names, logos, model numbers, part numbers, packaging text, and controls.',
+    ocrText ? `Noisy OCR hint: ${ocrText}` : '',
+    'Challenge your first interpretation before answering.',
+    'Return JSON only with keys: itemName, searchQuery, brand, model, upc, category, confidence, visibleText, visualDescription, selfVerified, selfCheck, notes.',
+    'category must be one of: general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
+    'Do not invent a model or function when the image does not support it.'
+  ].filter(Boolean).join('\n');
+
+  try {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_VISION_MODEL)}:generateContent`,
+      {
+        method:'POST',
+        headers:{
+          'x-goog-api-key':GEMINI_API_KEY,
+          'Content-Type':'application/json'
+        },
+        body:JSON.stringify({
+          contents:[{
+            role:'user',
+            parts:[
+              { inline_data:{ mime_type:mimeType, data:base64 } },
+              { text:prompt }
+            ]
+          }],
+          generationConfig:{
+            responseMimeType:'application/json',
+            temperature:0.1,
+            maxOutputTokens:700,
+            thinkingConfig:{ thinkingLevel:'low' }
+          }
+        }),
+        signal:AbortSignal.timeout(18000)
+      }
+    );
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok) throw new Error(data?.error?.message || `Gemini vision failed (${response.status})`);
+    const text=(data?.candidates?.[0]?.content?.parts || []).map(x=>x?.text || '').join('').trim();
+    if(!text) throw new Error('Gemini returned no identification');
+    const parsed=JSON.parse(text);
+    return normalizeIdentification({
+      ...parsed,
+      visualConfidence:Number(parsed.confidence || 0),
+      photoVerified:Boolean(parsed.selfVerified),
+      verificationMethod:'gemini-photo',
+      verificationReason:'Identified by Gemini image understanding as a fallback when the primary vision model was unavailable.'
+    });
+  } catch(error) {
+    console.warn(`Gemini vision fallback unavailable: ${error.message}`);
+    return null;
+  }
+}
+
 function inferFallbackCategory(labels = [], text = '') {
   const haystack = [...labels, text].join(' ').toLowerCase();
   if (/car|truck|vehicle|jeep|automobile|tire|wheel|engine|motorcycle/.test(haystack)) return 'auto';
@@ -1844,12 +1949,29 @@ async function identifyWithoutCloudVision(ocrText = '', localLabels = []) {
 
 app.post('/api/identify/fallback', requireSubscription, async (req,res)=>{
   try{
+    const imageDataUrl=String(req.body?.imageDataUrl||'');
     const ocrText=String(req.body?.ocrText||'').slice(0,800);
-    const localLabels=Array.isArray(req.body?.localLabels)?req.body.localLabels.slice(0,8):[];
+
+    const gemini = await identifyWithGemini(imageDataUrl, ocrText);
+    if (gemini?.itemName) {
+      return res.json({ok:true,provider:'gemini-vision-fallback',model:GEMINI_VISION_MODEL,identification:gemini});
+    }
+
+    const localLabels=await classifyImageOnServer(imageDataUrl);
     const identification=await identifyWithoutCloudVision(ocrText,localLabels);
-    return res.json({ok:true,provider:'device+catalog+bing',model:null,identification});
+    return res.json({
+      ok:true,
+      provider:'render-local-vision+catalog+bing',
+      model:'onnx-community/mobilenet_v2_1.0_224',
+      identification,
+      localLabels
+    });
   }catch(error){
-    return res.status(422).json({ok:false,error:'The fallback identifier could not resolve this photo yet. Try a clearer angle showing logos, labels, controls, or model markings.'});
+    console.warn(`Fallback identifier failed: ${error.message}`);
+    return res.status(422).json({
+      ok:false,
+      error:'The fallback identifier could not resolve this photo yet. Try a clearer angle showing logos, labels, controls, or model markings.'
+    });
   }
 });
 
@@ -1970,6 +2092,9 @@ app.get('/health', (req, res) => {
     liveSearchReady: Object.values(providerConfig).some(Boolean),
     visionConfigured,
     visionModel: activeVisionModel || (visionConfigured ? GROQ_VISION_MODEL : null),
+    geminiVisionConfigured: Boolean(GEMINI_API_KEY),
+    geminiVisionModel: GEMINI_API_KEY ? GEMINI_VISION_MODEL : null,
+    localVisionFallback: true,
     resaleResearchConfigured: Boolean(GROQ_API_KEY),
     resaleResearchModel: activeResearchModel || (GROQ_API_KEY ? GROQ_RESEARCH_MODELS[0] : null),
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
@@ -2059,6 +2184,8 @@ app.listen(PORT, () => {
   console.log(`Admin login: ${adminConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   console.log(`Customer accounts: ${supabaseConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   console.log(`Automatic vision identification: ${visionConfigured ? `CONFIGURED (preferred ${GROQ_VISION_MODEL})` : 'NOT CONFIGURED'}`);
+  console.log(`Gemini vision fallback: ${GEMINI_API_KEY ? `CONFIGURED (${GEMINI_VISION_MODEL})` : 'NOT CONFIGURED'}`);
+  console.log('Local image fallback: CONFIGURED (MobileNet q8 on Render)');
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
