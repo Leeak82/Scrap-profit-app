@@ -195,9 +195,10 @@
     <section class="card">
       <h2>4. Inventory</h2>
       <div class="grid two">
-        <button onclick="saveItem()">Save Current Item</button>
+        <button id="saveCurrentBtn" class="green" onclick="saveItem()">💾 Save Current Item</button>
         <button class="danger" onclick="clearInventory()">Clear Inventory</button>
       </div>
+      <p id="saveStatus" class="tiny">Save works even before pricing is complete.</p>
       <div id="inventory"></div>
     </section>
   </main>
@@ -207,6 +208,6 @@
   </footer>
 
   <script src="/analytics.js?v=1"></script>
-  <script src="/gate.js?v=12"></script>
+  <script src="/gate.js?v=13"></script>
 </body>
 </html>
