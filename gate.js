@@ -183,7 +183,7 @@ async function activateCheckoutReturn() {
 function loadProtectedApp() {
   if (document.querySelector('script[data-protected-app]')) return;
   const script = document.createElement('script');
-  script.src = '/app.js?v=10';
+  script.src = '/app.js?v=11';
   script.dataset.protectedApp = 'true';
   script.onerror = () => {
     gateStatus.textContent = 'Access is active, but the app failed to load. Refresh the page.';
