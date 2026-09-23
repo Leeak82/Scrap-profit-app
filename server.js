@@ -1724,6 +1724,135 @@ async function verifyIdentityCandidate(candidate, ocrText = '') {
   return merged;
 }
 
+
+function inferFallbackCategory(labels = [], text = '') {
+  const haystack = [...labels, text].join(' ').toLowerCase();
+  if (/car|truck|vehicle|jeep|automobile|tire|wheel|engine|motorcycle/.test(haystack)) return 'auto';
+  if (/backpack|bag|purse|luggage|clothing|shoe|jacket|shirt/.test(haystack)) return 'general';
+  if (/drill|saw|tool|wrench|hammer|torch|flashlight|detector|meter/.test(haystack)) return 'tools';
+  if (/camera|phone|laptop|computer|speaker|headphone|television|radio|electronic/.test(haystack)) return 'electronics';
+  if (/coin|figure|toy|model|collectible|vintage|card/.test(haystack)) return 'collectibles';
+  if (/chair|table|sofa|furniture|lamp|cabinet/.test(haystack)) return 'furniture';
+  if (/ring|necklace|watch|bracelet|jewelry/.test(haystack)) return 'jewelry';
+  return 'general';
+}
+
+function cleanSearchTitle(title = '') {
+  return String(title)
+    .replace(/\s*[|–—-]\s*(eBay|Amazon|Walmart|Mercari|Etsy|Facebook|OfferUp|Target|Best Buy).*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function rankFallbackCandidates(items = [], evidenceTokens = []) {
+  const tokens = [...new Set(evidenceTokens.flatMap(searchWords))].filter(Boolean).slice(0, 16);
+  return items.map(item => {
+    const hay = `${item.title || ''} ${item.description || ''}`.toLowerCase();
+    let score = 0;
+    for (const token of tokens) {
+      if (hay.includes(token)) score += token.length >= 6 ? 3 : 2;
+    }
+    if (/ebay|mercari|walmart|amazon|target|bestbuy|best buy/i.test(item.url || item.title || '')) score += 1;
+    return { item, score };
+  }).sort((a,b) => b.score - a.score);
+}
+
+async function identifyWithoutCloudVision(ocrText = '', localLabels = []) {
+  const labels = Array.isArray(localLabels)
+    ? localLabels.map(x => String(x || '').trim()).filter(Boolean).slice(0, 8)
+    : [];
+  const cleanedOcr = cleanOcrEvidence(ocrText);
+  const usefulOcr = meaningfulOcrQuery(cleanedOcr);
+
+  if (usefulOcr) {
+    const catalog = await searchUpcItemByText(usefulOcr).catch(() => null);
+    if (catalog?.itemName) {
+      return normalizeIdentification({
+        ...catalog,
+        verified: false,
+        photoVerified: true,
+        confidence: Math.max(Number(catalog.confidence || 0), 0.68),
+        visualConfidence: 0.68,
+        selfVerified: true,
+        selfCheck: 'Visible text from the photo produced a matching retail catalog candidate.',
+        verificationMethod: 'device-text+catalog',
+        verificationReason: 'Cloud vision was unavailable; the item was resolved from device-read text and a product catalog match.',
+        notes: 'Fallback identity produced without another AI request.'
+      });
+    }
+  }
+
+  const seedParts = [usefulOcr, ...labels].filter(Boolean);
+  if (!seedParts.length) throw new Error('The device could not extract enough visual or text evidence from this photo.');
+
+  const seed = seedParts.join(' ').slice(0, 220);
+  const queries = [
+    seed,
+    usefulOcr ? `"${usefulOcr}" ${labels.slice(0,3).join(' ')}` : seed,
+    `${seed} product model brand`
+  ];
+  const settled = await Promise.allSettled(queries.map(q => bingRssSearch(q, 10)));
+  const items=[]; const seen=new Set();
+  for(const result of settled){
+    if(result.status!=='fulfilled') continue;
+    for(const item of result.value){
+      const key=item.url || item.title;
+      if(!key || seen.has(key)) continue;
+      seen.add(key); items.push(item);
+      if(items.length>=24) break;
+    }
+    if(items.length>=24) break;
+  }
+  if(!items.length) throw new Error('Fallback web search returned no usable identity evidence.');
+
+  const ranked=rankFallbackCandidates(items,[usefulOcr,...labels]);
+  const top=ranked[0];
+  if(!top || top.score<2) throw new Error('Fallback search could not resolve a reliable product candidate.');
+
+  const candidateName=cleanSearchTitle(top.item.title);
+  const topThree=ranked.filter(x=>x.score>0).slice(0,6);
+  const domains=new Set(topThree.map(x=>sourceDomain(x.item.url)).filter(Boolean));
+  const corroborating=topThree.filter(x=>cleanSearchTitle(x.item.title).toLowerCase().includes(candidateName.toLowerCase().split(' ').slice(0,2).join(' '))).length;
+  const photoVerified=(domains.size>=2 && top.score>=4) || (Boolean(usefulOcr) && top.score>=5);
+  const category=inferFallbackCategory(labels, `${cleanedOcr} ${candidateName}`);
+
+  return normalizeIdentification({
+    itemName:candidateName || seed,
+    searchQuery:candidateName || seed,
+    brand:'',
+    model:'',
+    category,
+    confidence:photoVerified ? 0.7 : 0.45,
+    visualConfidence:photoVerified ? 0.7 : 0.45,
+    visibleText:cleanedOcr ? cleanedOcr.split(' ').slice(0,12) : [],
+    visualDescription:labels.length ? `On-device visual labels: ${labels.join(', ')}` : '',
+    selfVerified:photoVerified,
+    selfCheck:photoVerified
+      ? 'Device-side visual/text evidence was corroborated by multiple live search results.'
+      : 'Device-side evidence produced a plausible candidate but not enough corroboration for high confidence.',
+    verified:false,
+    photoVerified,
+    verificationMethod:'device-vision+web',
+    verificationReason:photoVerified
+      ? 'Cloud vision was unavailable, so the app used device-side visual classification/text plus independent web evidence.'
+      : 'Cloud vision was unavailable and fallback evidence was only partially corroborated.',
+    evidenceSources:topThree.map(x=>({title:x.item.title||'Search result',url:x.item.url||''})).slice(0,6),
+    notes:'Quota-independent fallback identity.'
+  });
+}
+
+app.post('/api/identify/fallback', requireSubscription, async (req,res)=>{
+  try{
+    const ocrText=String(req.body?.ocrText||'').slice(0,800);
+    const localLabels=Array.isArray(req.body?.localLabels)?req.body.localLabels.slice(0,8):[];
+    const identification=await identifyWithoutCloudVision(ocrText,localLabels);
+    return res.json({ok:true,provider:'device+catalog+bing',model:null,identification});
+  }catch(error){
+    return res.status(422).json({ok:false,error:'The fallback identifier could not resolve this photo yet. Try a clearer angle showing logos, labels, controls, or model markings.'});
+  }
+});
+
 app.post('/api/identify', requireSubscription, async (req, res) => {
   try {
     const imageDataUrl = String(req.body?.imageDataUrl || '');
