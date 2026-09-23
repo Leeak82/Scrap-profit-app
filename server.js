@@ -930,17 +930,23 @@ function normalizeIdentification(raw = {}) {
     ? String(raw.category).toLowerCase()
     : 'general';
   const itemName = String(raw.itemName || raw.searchQuery || '').trim().slice(0, 180);
+  const visibleText = Array.isArray(raw.visibleText)
+    ? raw.visibleText.map(x => String(x).trim()).filter(Boolean).slice(0, 12)
+    : [];
+  const evidence = [itemName, raw.searchQuery, raw.brand, raw.model, ...visibleText].join(' ');
+  const looksLikePinpointer = /\b(?:gp[- ]?pointer|pinpointer|metal detector)\b/i.test(evidence);
+  const correctedItemName = looksLikePinpointer && !/metal detector|pinpointer/i.test(itemName)
+    ? `${itemName} handheld pinpointer metal detector`.trim()
+    : itemName;
   return {
-    itemName,
-    searchQuery: String(raw.searchQuery || itemName).trim().slice(0, 180),
+    itemName: correctedItemName,
+    searchQuery: String(raw.searchQuery || correctedItemName).trim().slice(0, 180),
     brand: String(raw.brand || '').trim().slice(0, 100),
     model: String(raw.model || '').trim().slice(0, 100),
     upc: String(raw.upc || '').replace(/\D/g, '').slice(0, 18),
-    category,
+    category: looksLikePinpointer ? 'tools' : category,
     confidence: Math.max(0, Math.min(1, Number(raw.confidence || 0))),
-    visibleText: Array.isArray(raw.visibleText)
-      ? raw.visibleText.map(x => String(x).trim()).filter(Boolean).slice(0, 12)
-      : [],
+    visibleText,
     notes: String(raw.notes || '').trim().slice(0, 300)
   };
 }
@@ -1059,6 +1065,8 @@ async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
     'searchQuery should include brand + model/part number when supported by the image.',
     'confidence must be a number from 0 to 1.',
     'visibleText must be an array of short strings actually visible in the photo.',
+    'Identify the object function before naming it. Do not confuse a pinpointer/handheld metal detector with a laser pointer just because both are wand-shaped.',
+    'If visible text says GP-POINTER or similar and the device is a handheld detection wand, identify it as a pinpointer metal detector unless the photo clearly proves otherwise.',
     'Do not invent a brand, model, UPC, specification, or product variant. Use empty strings when unknown.'
   ].filter(Boolean).join('\n');
 
@@ -1102,6 +1110,181 @@ async function probeGroqVisionModels() {
   }
   console.warn('Groq vision self-test: no permitted vision model found');
   return null;
+}
+
+
+const GROQ_RESEARCH_MODELS = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'];
+let activeResearchModel = null;
+
+function clampText(value, max = 1000) {
+  return String(value || '').trim().slice(0, max);
+}
+
+function normalizeResearch(raw = {}) {
+  let low = cleanPrice(raw.low);
+  let high = cleanPrice(raw.high);
+  let medianPrice = cleanPrice(raw.median);
+  let suggestedListPrice = cleanPrice(raw.suggestedListPrice);
+  let quickSalePrice = cleanPrice(raw.quickSalePrice);
+  if (low && high && low > high) [low, high] = [high, low];
+  if (!medianPrice && low && high) medianPrice = Math.round((low + high) / 2);
+  if (!suggestedListPrice && medianPrice) suggestedListPrice = Math.round(medianPrice * 0.95);
+  if (!quickSalePrice && low) quickSalePrice = Math.round(low * 0.95);
+  const sources = Array.isArray(raw.sources) ? raw.sources.slice(0, 8).map(source => ({
+    title: clampText(source?.title, 180),
+    url: /^https?:\/\//i.test(String(source?.url || '')) ? String(source.url).slice(0, 1000) : '',
+    price: cleanPrice(source?.price),
+    status: clampText(source?.status, 60)
+  })).filter(source => source.title || source.url) : [];
+  const category = IDENTIFY_CATEGORIES.has(String(raw.category || '').toLowerCase())
+    ? String(raw.category).toLowerCase()
+    : 'general';
+  return {
+    canonicalName: clampText(raw.canonicalName, 180),
+    low,
+    high,
+    median: medianPrice,
+    suggestedListPrice,
+    quickSalePrice,
+    confidence: Math.max(0, Math.min(1, Number(raw.confidence || 0))),
+    basis: clampText(raw.basis, 600),
+    title: clampText(raw.title, 80),
+    description: clampText(raw.description, 1800),
+    category,
+    sources
+  };
+}
+
+async function groqBrowserResearch(itemName, context = {}) {
+  if (!GROQ_API_KEY) throw new Error('Live resale research is not configured');
+  const condition = clampText(context.condition || 'used / good', 80);
+  const category = clampText(context.category || 'general', 80);
+  const visible = clampText((context.visibleText || []).join(' '), 300);
+  const prompt = [
+    'You are the live resale-research engine for a storage-unit flipping app.',
+    `Research the exact item: "${itemName}".`,
+    `Condition: ${condition}. Category hint: ${category}.`,
+    visible ? `Visible text from the item photo: ${visible}.` : '',
+    'Search the current US web for relevant resale evidence. Prioritize eBay current listings and sold/completed evidence when publicly accessible, then other resale marketplaces and retailer/product pages.',
+    'Reject unrelated products, bundles, premium brands, and obvious mismatches. Do not treat a Garrett detector as the same product as a generic GP-Pointer.',
+    'Report at least 4 relevant comparable prices when possible. Distinguish sold/completed from active asking prices.',
+    'Include full source URLs in plain text.',
+    'Do not invent sold prices, source URLs, condition, accessories, or specifications.',
+    'End with a concise factual market summary.'
+  ].filter(Boolean).join('\n');
+
+  const errors = [];
+  for (const model of GROQ_RESEARCH_MODELS) {
+    try {
+      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${GROQ_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.2,
+          max_completion_tokens: 1800,
+          reasoning_effort: 'low',
+          tool_choice: 'required',
+          tools: [{ type: 'browser_search' }]
+        })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const err = new Error(data?.error?.message || `Web research failed (${response.status})`);
+        err.status = response.status;
+        throw err;
+      }
+      const text = data?.choices?.[0]?.message?.content || '';
+      if (!text.trim()) throw new Error('Web research returned no content');
+      activeResearchModel = model;
+      return { text, model };
+    } catch (error) {
+      errors.push(`${model}: ${error.message}`);
+      if (![400, 403, 404].includes(Number(error.status || 0))) break;
+    }
+  }
+  throw new Error(errors.join(' | ') || 'No Groq browser-search model was available');
+}
+
+async function structureResaleResearch(itemName, researchText, context = {}) {
+  const condition = clampText(context.condition || 'used / good', 80);
+  const prompt = [
+    'Convert the following live resale research into one JSON object only.',
+    `Exact item requested: ${itemName}`,
+    `Condition: ${condition}`,
+    'Required keys: canonicalName, low, high, median, suggestedListPrice, quickSalePrice, confidence, basis, title, description, category, sources.',
+    'low/high/median/list prices must be numeric US-dollar amounts or 0 if unsupported.',
+    'Use realistic comparable prices only. Prefer sold/completed evidence over active asks when available.',
+    'title must be a clean marketplace title under 80 characters.',
+    'description must be ready to paste into a local marketplace listing, concise and factual, and must not claim accessories/specifications not supported by the evidence.',
+    'category must be one of general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
+    'sources must be an array of up to 8 objects with title, url, price, status.',
+    'Do not invent URLs. Preserve only URLs actually present in the research.',
+    'RESEARCH:',
+    researchText.slice(0, 12000)
+  ].join('\n');
+
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: activeVisionModel || GROQ_VISION_MODEL,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.1,
+      max_completion_tokens: 1200,
+      reasoning_effort: 'none',
+      response_format: { type: 'json_object' }
+    })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.error?.message || `Research normalization failed (${response.status})`);
+  const content = data?.choices?.[0]?.message?.content || '';
+  let parsed;
+  try { parsed = JSON.parse(content); }
+  catch { throw new Error('Research model returned invalid structured data'); }
+  return normalizeResearch(parsed);
+}
+
+app.post('/api/research', requireSubscription, async (req, res) => {
+  try {
+    const itemName = clampText(req.body?.itemName, 180);
+    if (!itemName) return res.status(400).json({ ok: false, error: 'Item name is required' });
+    const context = {
+      condition: clampText(req.body?.condition, 80),
+      category: clampText(req.body?.category, 80),
+      visibleText: Array.isArray(req.body?.visibleText) ? req.body.visibleText.slice(0, 12) : []
+    };
+    const live = await groqBrowserResearch(itemName, context);
+    const research = await structureResaleResearch(itemName, live.text, context);
+    return res.json({
+      ok: true,
+      provider: 'groq-browser-search',
+      researchModel: live.model,
+      research,
+      researchText: live.text.slice(0, 12000)
+    });
+  } catch (error) {
+    return res.status(502).json({ ok: false, error: error.message });
+  }
+});
+
+async function probeResearchModel() {
+  if (!GROQ_API_KEY) return null;
+  try {
+    const live = await groqBrowserResearch('GP-Pointer handheld pinpointer metal detector', { condition: 'used / good', category: 'tools' });
+    console.log(`Groq resale research self-test: PASS (${live.model})`);
+    return live.model;
+  } catch (error) {
+    console.warn(`Groq resale research self-test: unavailable - ${error.message}`);
+    return null;
+  }
 }
 
 app.post('/api/identify', requireSubscription, async (req, res) => {
@@ -1204,6 +1387,8 @@ app.get('/health', (req, res) => {
     liveSearchReady: Object.values(providerConfig).some(Boolean),
     visionConfigured,
     visionModel: activeVisionModel || (visionConfigured ? GROQ_VISION_MODEL : null),
+    resaleResearchConfigured: Boolean(GROQ_API_KEY),
+    resaleResearchModel: activeResearchModel,
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     billingMode: stripeConfigured ? stripeMode : null,
     adminConfigured,
@@ -1293,5 +1478,6 @@ app.listen(PORT, () => {
   console.log(`Automatic vision identification: ${visionConfigured ? `CONFIGURED (preferred ${GROQ_VISION_MODEL})` : 'NOT CONFIGURED'}`);
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   probeGroqVisionModels().catch(error => console.error(`Groq vision self-test failed: ${error.message}`));
+  probeResearchModel().catch(error => console.error(`Groq resale research self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
