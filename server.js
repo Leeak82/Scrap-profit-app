@@ -1,12 +1,25 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import Stripe from 'stripe';
+import crypto from 'crypto';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-const APP_VERSION = '5.1.0';
+const APP_VERSION = '6.0.0';
 const RUN_PROVIDER_SELF_TEST = String(process.env.RUN_PROVIDER_SELF_TEST || '').toLowerCase() === 'true';
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || '';
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || '';
+const STRIPE_PRICE_MONTHLY = process.env.STRIPE_PRICE_MONTHLY || '';
+const STRIPE_PRICE_YEARLY = process.env.STRIPE_PRICE_YEARLY || '';
+const APP_URL = String(process.env.APP_URL || '').replace(/\/$/, '');
+const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET || STRIPE_SECRET_KEY;
+const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
 
 const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
@@ -19,9 +32,238 @@ const providerConfig = {
   googleCustomSearch: Boolean(GOOGLE_API_KEY && GOOGLE_CX)
 };
 
-app.use(cors({ origin: ALLOWED_ORIGIN === '*' ? true : ALLOWED_ORIGIN }));
+app.use(cors({ origin: ALLOWED_ORIGIN === '*' ? true : ALLOWED_ORIGIN, credentials: true }));
+
+app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), (req, res) => {
+  if (!stripe || !STRIPE_WEBHOOK_SECRET) {
+    return res.status(503).json({ ok: false, error: 'Stripe webhook is not configured' });
+  }
+
+  try {
+    const signature = req.headers['stripe-signature'];
+    const event = stripe.webhooks.constructEvent(req.body, signature, STRIPE_WEBHOOK_SECRET);
+    if (['checkout.session.completed', 'customer.subscription.updated', 'customer.subscription.deleted', 'invoice.payment_failed'].includes(event.type)) {
+      console.log(`Stripe webhook: ${event.type}`);
+    }
+    return res.json({ received: true });
+  } catch (error) {
+    return res.status(400).send(`Webhook Error: ${error.message}`);
+  }
+});
+
 app.use(express.json({ limit: '2mb' }));
-app.use(express.static('.'));
+
+
+function parseCookies(req) {
+  const header = String(req.headers.cookie || '');
+  return Object.fromEntries(
+    header.split(';').map(part => part.trim()).filter(Boolean).map(part => {
+      const index = part.indexOf('=');
+      return index === -1 ? [part, ''] : [part.slice(0, index), decodeURIComponent(part.slice(index + 1))];
+    })
+  );
+}
+
+function accessSignature(sessionId) {
+  if (!ACCESS_TOKEN_SECRET) return '';
+  return crypto.createHmac('sha256', ACCESS_TOKEN_SECRET).update(sessionId).digest('base64url');
+}
+
+function makeAccessToken(sessionId) {
+  return `${sessionId}.${accessSignature(sessionId)}`;
+}
+
+function readAccessSessionId(req) {
+  const token = parseCookies(req).scrap_access || '';
+  const splitAt = token.lastIndexOf('.');
+  if (splitAt <= 0) return '';
+  const sessionId = token.slice(0, splitAt);
+  const signature = token.slice(splitAt + 1);
+  const expected = accessSignature(sessionId);
+  if (!expected || signature.length !== expected.length) return '';
+  const valid = crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+  return valid ? sessionId : '';
+}
+
+function setAccessCookie(req, res, sessionId) {
+  const secure = req.protocol === 'https' || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const parts = [
+    `scrap_access=${encodeURIComponent(makeAccessToken(sessionId))}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    'Max-Age=31536000'
+  ];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearAccessCookie(req, res) {
+  const secure = req.protocol === 'https' || String(req.headers['x-forwarded-proto'] || '').includes('https');
+  const parts = ['scrap_access=', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function subscriptionIsActive(subscription) {
+  return Boolean(subscription && ['active', 'trialing'].includes(subscription.status));
+}
+
+async function loadEntitlement(req) {
+  if (!stripe || !ACCESS_TOKEN_SECRET) return { active: false, reason: 'billing_not_configured' };
+  const sessionId = readAccessSessionId(req);
+  if (!sessionId) return { active: false, reason: 'no_access_cookie' };
+
+  try {
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (!session.subscription || !session.customer) return { active: false, reason: 'no_subscription' };
+    const subscriptionId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    if (!subscriptionIsActive(subscription)) {
+      return { active: false, reason: subscription.status || 'inactive', session, subscription };
+    }
+
+    const priceId = subscription.items?.data?.[0]?.price?.id || '';
+    const plan = priceId === STRIPE_PRICE_YEARLY ? 'yearly' : priceId === STRIPE_PRICE_MONTHLY ? 'monthly' : 'subscriber';
+    return { active: true, session, subscription, plan };
+  } catch (error) {
+    console.warn(`Entitlement check failed: ${error.message}`);
+    return { active: false, reason: 'verification_failed' };
+  }
+}
+
+async function requireSubscription(req, res, next) {
+  const entitlement = await loadEntitlement(req);
+  if (!entitlement.active) return res.status(402).json({ ok: false, error: 'Active subscription required' });
+  req.entitlement = entitlement;
+  next();
+}
+
+function requestOrigin(req) {
+  return APP_URL || `${req.protocol}://${req.get('host')}`;
+}
+
+async function publicPrice(priceId) {
+  if (!stripe || !priceId) return null;
+  const price = await stripe.prices.retrieve(priceId);
+  return {
+    id: price.id,
+    amount: price.unit_amount,
+    currency: price.currency,
+    interval: price.recurring?.interval || null,
+    intervalCount: price.recurring?.interval_count || 1
+  };
+}
+
+app.get(['/', '/index.html'], (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(ROOT_DIR, 'index.html'));
+});
+
+for (const asset of ['style.css', 'gate.js', 'manifest.json', 'icon.svg', 'sw.js']) {
+  app.get(`/${asset}`, (req, res) => res.sendFile(path.join(ROOT_DIR, asset)));
+}
+
+app.get('/app.js', requireSubscription, (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(path.join(ROOT_DIR, 'app.js'));
+});
+
+app.get('/api/billing/config', async (req, res) => {
+  try {
+    const [monthly, yearly] = await Promise.all([
+      publicPrice(STRIPE_PRICE_MONTHLY),
+      publicPrice(STRIPE_PRICE_YEARLY)
+    ]);
+    res.json({
+      ok: true,
+      configured: Boolean(stripe && (monthly || yearly)),
+      monthly,
+      yearly
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, configured: false, error: error.message });
+  }
+});
+
+app.post('/api/billing/checkout', async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
+    const plan = String(req.body?.plan || 'monthly').toLowerCase();
+    const price = plan === 'yearly' ? STRIPE_PRICE_YEARLY : STRIPE_PRICE_MONTHLY;
+    if (!price) return res.status(503).json({ ok: false, error: `${plan} subscription price is not configured` });
+
+    const origin = requestOrigin(req);
+    const session = await stripe.checkout.sessions.create({
+      mode: 'subscription',
+      line_items: [{ price, quantity: 1 }],
+      success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/?checkout=cancelled`,
+      allow_promotion_codes: true
+    });
+
+    res.json({ ok: true, url: session.url });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.post('/api/billing/activate', async (req, res) => {
+  try {
+    if (!stripe || !ACCESS_TOKEN_SECRET) return res.status(503).json({ ok: false, error: 'Billing access is not configured' });
+    const sessionId = String(req.body?.sessionId || '').trim();
+    if (!sessionId.startsWith('cs_')) return res.status(400).json({ ok: false, error: 'Invalid checkout session' });
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (!session.subscription || !session.customer) return res.status(402).json({ ok: false, error: 'Subscription checkout is not complete' });
+    const subscriptionId = typeof session.subscription === 'string' ? session.subscription : session.subscription.id;
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    if (!subscriptionIsActive(subscription)) {
+      return res.status(402).json({ ok: false, error: `Subscription is ${subscription.status}` });
+    }
+
+    setAccessCookie(req, res, sessionId);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.get('/api/subscription/status', async (req, res) => {
+  const entitlement = await loadEntitlement(req);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    configured: Boolean(stripe && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
+    active: entitlement.active,
+    plan: entitlement.active ? entitlement.plan : null,
+    reason: entitlement.active ? null : entitlement.reason
+  });
+});
+
+app.post('/api/billing/portal', async (req, res) => {
+  try {
+    if (!stripe) return res.status(503).json({ ok: false, error: 'Stripe is not configured' });
+    const entitlement = await loadEntitlement(req);
+    if (!entitlement.active) return res.status(401).json({ ok: false, error: 'Active subscription required' });
+
+    const customer = typeof entitlement.session.customer === 'string'
+      ? entitlement.session.customer
+      : entitlement.session.customer.id;
+    const portal = await stripe.billingPortal.sessions.create({
+      customer,
+      return_url: requestOrigin(req)
+    });
+    res.json({ ok: true, url: portal.url });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.post('/api/billing/logout', (req, res) => {
+  clearAccessCookie(req, res);
+  res.json({ ok: true });
+});
 
 function cleanPrice(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
@@ -155,11 +397,12 @@ app.get('/health', (req, res) => {
     ok: true,
     version: APP_VERSION,
     providers: providerConfig,
-    liveSearchReady: Object.values(providerConfig).some(Boolean)
+    liveSearchReady: Object.values(providerConfig).some(Boolean),
+    billingConfigured: Boolean(stripe && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY))
   });
 });
 
-app.get('/api/compare', async (req, res) => {
+app.get('/api/compare', requireSubscription, async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
     const limit = Number(req.query.limit || 20);
@@ -217,5 +460,6 @@ async function providerSelfTest() {
 
 app.listen(PORT, () => {
   console.log(`Value Scanner v${APP_VERSION} running on port ${PORT}`);
+  console.log(`Subscription billing: ${stripe && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
