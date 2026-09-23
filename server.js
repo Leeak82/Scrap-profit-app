@@ -48,8 +48,8 @@ const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || '';
 const GOOGLE_CX = process.env.GOOGLE_CX || '';
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
-const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.6-27b';
-const GROQ_VISION_FALLBACKS = ['qwen/qwen3.6-27b', 'qwen/qwen3.8-27b'];
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
+const GROQ_VISION_FALLBACKS = ['qwen/qwen3.8-27b'];
 const visionConfigured = Boolean(GROQ_API_KEY);
 let activeVisionModel = null;
 
