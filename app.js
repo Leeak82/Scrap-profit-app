@@ -196,6 +196,53 @@ async function detectBarcode(file) {
   }
 }
 
+
+let tesseractLoadPromise = null;
+
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (tesseractLoadPromise) return tesseractLoadPromise;
+  tesseractLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    script.async = true;
+    script.onload = () => window.Tesseract ? resolve(window.Tesseract) : reject(new Error('OCR library did not load'));
+    script.onerror = () => reject(new Error('OCR library could not be loaded'));
+    document.head.appendChild(script);
+  });
+  return tesseractLoadPromise;
+}
+
+async function detectVisibleText(file) {
+  if ('TextDetector' in window) {
+    try {
+      const bitmap = await createImageBitmap(file);
+      const blocks = await new TextDetector().detect(bitmap);
+      bitmap.close?.();
+      const text = (blocks || []).map(x => x.rawValue || '').join(' ').replace(/\s+/g, ' ').trim();
+      if (text.length >= 3) return text.slice(0, 500);
+    } catch {}
+  }
+
+  try {
+    const Tesseract = await loadTesseract();
+    const result = await Tesseract.recognize(file, 'eng', { logger: () => {} });
+    return String(result?.data?.text || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+  } catch {
+    return '';
+  }
+}
+
+async function visionAvailability() {
+  try {
+    const response = await fetch('/health', { cache: 'no-store' });
+    const data = await response.json();
+    return Boolean(response.ok && data?.visionConfigured);
+  } catch {
+    return false;
+  }
+}
+
 function setIdentifyStatus(html, warning = false) {
   const status = els('identifyStatus');
   if (!status) return;
@@ -212,20 +259,22 @@ async function identifyPhoto() {
 
   const button = els('identifyBtn');
   if (button) button.disabled = true;
-  setIdentifyStatus('<b>Identifying item…</b><br>Reading the photo, labels, model numbers, and barcode if present.');
+  setIdentifyStatus('<b>Identifying item…</b><br>Reading the photo, labels, model numbers, and barcode automatically.');
 
   try {
     const prepared = await prepareIdentificationImage(selectedPhotoFile);
-    const [imageDataUrl, barcode] = await Promise.all([
+    const hasCloudVision = await visionAvailability();
+    const [imageDataUrl, barcode, ocrText] = await Promise.all([
       fileToDataUrl(prepared),
-      detectBarcode(prepared)
+      detectBarcode(prepared),
+      hasCloudVision ? Promise.resolve('') : detectVisibleText(prepared)
     ]);
 
     const response = await fetch('/api/identify', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageDataUrl, barcode })
+      body: JSON.stringify({ imageDataUrl, barcode, ocrText })
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.ok) throw new Error(data.error || `Identification failed (${response.status})`);
