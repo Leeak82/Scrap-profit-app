@@ -118,7 +118,7 @@ function handlePhoto(event) {
     <img src="${url}" alt="Selected item photo" />
     <div class="action warningBox">
       <b>Photo loaded.</b><br>
-      Use Lens/eBay image search to identify it, then enter the item name. Live price compare needs the backend API URL connected.
+      Use Lens/eBay image search to identify it, then enter the item name and check realistic resale comps.
     </div>`;
 }
 
@@ -248,7 +248,7 @@ function analyze() {
 
   if (!low && !high) {
     currentItem = null;
-    els('result').innerHTML = `<h2>2. Result</h2><div class="action warningBox"><b>${item}</b><br>No comp prices loaded yet. Run Live Compare with backend connected or enter low/high comps manually.</div>`;
+    els('result').innerHTML = `<h2>2. Result</h2><div class="action warningBox"><b>${item}</b><br>No comp prices loaded yet. Use the research links below, then enter low/high realistic comps.</div>`;
     buildLinks();
     return;
   }
@@ -312,10 +312,8 @@ function renderInventory() {
 
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; els('installBtn').classList.remove('hidden'); });
 els('installBtn').addEventListener('click', async () => { if (!deferredPrompt) return; deferredPrompt.prompt(); await deferredPrompt.userChoice; deferredPrompt = null; els('installBtn').classList.add('hidden'); });
-if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+// Offline service-worker caching is intentionally disabled for subscription access control.
 els('photoInput').addEventListener('change', handlePhoto);
 ['itemName', 'category'].forEach(id => els(id).addEventListener('input', buildLinks));
-loadApiBase();
 buildLinks();
 renderInventory();
-checkBackend();

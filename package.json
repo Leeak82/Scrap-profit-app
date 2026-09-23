@@ -1,13 +1,13 @@
 {
   "name": "storage-unit-value-scanner",
-  "version": "5.1.0",
-  "description": "Storage-unit resale and scrap value assistant with verified manual comps and optional live search providers.",
+  "version": "6.0.0",
+  "description": "Subscription-gated resale and scrap value assistant with optional live search providers.",
   "main": "server.js",
   "type": "module",
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --check server.js && node --check app.js",
+    "test": "node --check server.js && node --check app.js && node --check gate.js",
     "prestart": "npm test"
   },
   "engines": {
