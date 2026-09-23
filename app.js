@@ -277,6 +277,20 @@ function safeSourceUrl(value) {
   }
 }
 
+function friendlyWorkflowError(message = '') {
+  const text = String(message || '');
+  if (/rate limit|tokens per day|TPD|try again in/i.test(text)) {
+    return 'Live web research is temporarily at its provider limit. The app is switching to its fallback search when available.';
+  }
+  if (/fallback web search returned no results|Fallback search failed/i.test(text)) {
+    return 'Current web comps are temporarily unavailable for this item. Try a broader item name or retry shortly.';
+  }
+  if (/verification/i.test(text)) {
+    return 'The app could not independently verify this identity from current web evidence.';
+  }
+  return 'The live research step could not finish right now.';
+}
+
 function renderResearchStatus(research) {
   const box = els('researchStatus');
   if (!box) return;
@@ -341,7 +355,7 @@ async function autoResearchItem(identified) {
   } catch (error) {
     if (box) {
       box.className = 'action warningBox';
-      box.innerHTML = `<b>Live market research could not finish.</b><br>${escapeHtml(error.message)}<br><small>The verified identity step is still available; OCR is only supporting evidence.</small>`;
+      box.innerHTML = `<b>Live market research could not finish.</b><br>${escapeHtml(friendlyWorkflowError(error.message))}<br><small>The item name remains editable, and you can retry Check Current Comps without re-uploading the photo.</small>`;
     }
     analyze();
   }
@@ -464,7 +478,7 @@ async function identifyPhoto() {
     );
     await autoResearchItem(identified);
   } catch (error) {
-    setIdentifyStatus(`<b>Automatic identification failed.</b><br>${error.message}`, true);
+    setIdentifyStatus(`<b>Automatic identification could not finish.</b><br>${escapeHtml(friendlyWorkflowError(error.message))}`, true);
   } finally {
     if (button) button.disabled = false;
   }
