@@ -178,7 +178,16 @@ async function requireSubscription(req, res, next) {
 }
 
 function requestOrigin(req) {
-  return APP_URL || `${req.protocol}://${req.get('host')}`;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const protocol = forwardedProto || req.protocol || 'https';
+  const currentOrigin = `${protocol}://${req.get('host')}`;
+
+  if (!APP_URL) return currentOrigin;
+  try {
+    return new URL(APP_URL).host === req.get('host') ? APP_URL : currentOrigin;
+  } catch {
+    return currentOrigin;
+  }
 }
 
 async function publicPrice(priceId) {
