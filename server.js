@@ -1169,12 +1169,12 @@ function normalizeResearch(raw = {}) {
   };
 }
 
-async function groqBrowserResearch(itemName, context = {}) {
+async function groqBrowserResearch(itemName, context = {}, customPrompt = '') {
   if (!GROQ_API_KEY) throw new Error('Live resale research is not configured');
   const condition = clampText(context.condition || 'used / good', 80);
   const category = clampText(context.category || 'general', 80);
   const visible = clampText((context.visibleText || []).join(' '), 300);
-  const prompt = [
+  const prompt = customPrompt || [
     'You are the live resale-research engine for a storage-unit flipping app.',
     `Research the exact item: "${itemName}".`,
     `Condition: ${condition}. Category hint: ${category}.`,
@@ -1321,8 +1321,8 @@ async function verifyIdentityCandidate(candidate, ocrText = '') {
     candidate.brand,
     candidate.model,
     observedText,
-    candidate.itemName
-  ].filter(Boolean).join(' ').slice(0, 500);
+    candidate.visualDescription
+  ].filter(Boolean).join(' ').slice(0, 700) || candidate.itemName;
 
   const verifyPrompt = [
     'You are verifying the identity of an unknown physical resale item from image-derived evidence.',
@@ -1483,9 +1483,11 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
             model: '',
             upc: barcode,
             category: 'general',
-            confidence: 0.55,
+            confidence: 0.25,
             visibleText: ocrText.split(' ').slice(0, 12),
-            notes: 'Identified from visible product text on the photo. Exact visual AI is not configured on this deployment.'
+            notes: 'OCR produced a text candidate only. This is not a verified identity.',
+            verified: false,
+            verificationReason: 'OCR alone cannot verify what the physical item is.'
           })
         });
       }
@@ -1532,9 +1534,11 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
               model: '',
               upc: barcode,
               category: 'general',
-              confidence: 0.55,
+              confidence: 0.25,
               visibleText: ocrText.split(' ').slice(0, 12),
-              notes: 'Cloud vision was unavailable, so identification used visible product text from the photo.'
+              notes: 'Cloud vision failed; OCR produced only an unverified text candidate.',
+              verified: false,
+              verificationReason: 'OCR alone cannot verify what the physical item is.'
             })
           });
         }
