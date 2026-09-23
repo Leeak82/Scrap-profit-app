@@ -5,3 +5,8 @@
 .paywallPlans{margin-top:18px}
 .paywallPlans button{min-height:54px}
 .paywallCard .sub{margin-bottom:10px}
+
+.adminLoginToggle{margin-top:12px}
+.adminLoginForm{margin-top:12px;padding-top:12px;border-top:1px solid rgba(255,255,255,.12)}
+.adminLoginForm input{width:100%;margin-bottom:10px}
+.adminLoginForm button{margin-top:4px}
