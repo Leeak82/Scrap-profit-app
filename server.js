@@ -341,11 +341,6 @@ async function loadEntitlement(req) {
     return { active: true, admin: true, plan: 'admin', username: adminUsername };
   }
 
-  const cachedUser = readUserAccess(req);
-  if (cachedUser) {
-    return { active: true, admin: false, plan: 'subscriber', user: cachedUser, cached: true };
-  }
-
   const supabaseUser = await getSupabaseUser(req);
   if (supabaseUser) {
     try {
@@ -356,6 +351,11 @@ async function loadEntitlement(req) {
       console.warn(`Account entitlement check failed: ${error.message}`);
       return { active: false, admin: false, user: supabaseUser, reason: 'verification_failed' };
     }
+  }
+
+  const cachedUser = readUserAccess(req);
+  if (cachedUser) {
+    return { active: true, admin: false, plan: 'subscriber', user: cachedUser, cached: true };
   }
 
   if (!stripeConfigured || !ACCESS_TOKEN_SECRET) return { active: false, admin: false, reason: 'billing_not_configured' };
