@@ -6,6 +6,7 @@ let selectedPhotoFile = null;
 let selectedPhotoUrl = '';
 let lastResearch = null;
 let generatedListing = null;
+let lastIdentification = null;
 
 function cloudAccount() {
   const account = window.scrapAccount || {};
@@ -52,7 +53,10 @@ function itemToCloudRow(item) {
     photo_name: item.photo || null,
     listing_text: item.listingText || '',
     source_data: {
-      created_display: item.created || new Date().toLocaleString()
+      saved_id: item.savedId || null,
+      created_display: item.created || new Date().toLocaleString(),
+      identification: item.identification || null,
+      research: item.research || null
     }
   };
 }
@@ -71,6 +75,9 @@ function cloudRowToItem(row) {
     score: Number(row.priority_score || 0),
     photo: row.photo_name || '',
     listingText: row.listing_text || '',
+    savedId: row.source_data?.saved_id || String(row.id || ''),
+    identification: row.source_data?.identification || null,
+    research: row.source_data?.research || null,
     created: row.source_data?.created_display || new Date(row.created_at).toLocaleString()
   };
 }
@@ -432,6 +439,7 @@ async function identifyPhoto() {
     if (!response.ok || !data.ok) throw new Error(data.error || `Identification failed (${response.status})`);
 
     const identified = data.identification || {};
+    lastIdentification = identified;
     const name = String(identified.searchQuery || identified.itemName || '').trim();
     if (!name) throw new Error('No usable product name was returned');
 
@@ -461,7 +469,7 @@ async function identifyPhoto() {
       return url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${label}</a>` : label;
     }).join(' • ');
 
-    if (!identified.verified) {
+    if (!identified.verified && !identified.photoVerified) {
       setIdentifyStatus(
         `<b>Unverified candidate:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>The identity could not be independently verified, so the app did not auto-price it. You can correct the item name and tap Check Current Comps.</small>`,
         true
@@ -473,8 +481,9 @@ async function identifyPhoto() {
       return;
     }
 
+    const identityLabel = identified.verified ? 'Web-verified' : 'Photo-identified';
     setIdentifyStatus(
-      `<b>Verified:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>Identity verified. Researching current comps and building the listing.</small>`
+      `<b>${identityLabel}:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.selfCheck ? `<br><small>${escapeHtml(identified.selfCheck)}</small>` : ''}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>Continuing to current comps and listing preparation.</small>`
     );
     await autoResearchItem(identified);
   } catch (error) {
@@ -725,26 +734,113 @@ async function copyPost() {
   catch { alert('Copy failed. Long press the text and copy manually.'); }
 }
 
-async function saveItem() {
-  if (!currentItem) { analyze(); if (!currentItem) return; }
+function makeSavedId() {
+  try { return crypto.randomUUID(); }
+  catch { return `saved-${Date.now()}-${Math.random().toString(36).slice(2,8)}`; }
+}
 
+function readLocalInventory() {
   try {
-    if (cloudAccount()) {
+    const value = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalInventory(items) {
+  localStorage.setItem('valueScannerInventory', JSON.stringify(items));
+}
+
+function buildSaveSnapshot() {
+  const item = itemNameValue();
+  if (!item) return null;
+
+  const category = els('category')?.value || 'general';
+  const low = Number(els('lowComp')?.value || currentItem?.low || lastResearch?.low || 0);
+  const high = Number(els('highComp')?.value || currentItem?.high || lastResearch?.high || 0);
+  const now = new Date().toLocaleString();
+
+  return {
+    savedId: currentItem?.savedId || makeSavedId(),
+    item,
+    category,
+    low,
+    high,
+    fairPrice: Number(currentItem?.fairPrice || lastResearch?.median || 0),
+    fastPrice: Number(currentItem?.fastPrice || lastResearch?.suggestedListPrice || 0),
+    floorPrice: Number(currentItem?.floorPrice || lastResearch?.quickSalePrice || 0),
+    holdPrice: Number(currentItem?.holdPrice || lastResearch?.high || 0),
+    score: Number(currentItem?.score || 0),
+    photo: selectedPhotoName || currentItem?.photo || '',
+    listingText: currentItem?.listingText || generatedListing?.description || '',
+    identification: lastIdentification ? {
+      itemName: lastIdentification.itemName || '',
+      brand: lastIdentification.brand || '',
+      model: lastIdentification.model || '',
+      verified: Boolean(lastIdentification.verified),
+      photoVerified: Boolean(lastIdentification.photoVerified),
+      verificationMethod: lastIdentification.verificationMethod || '',
+      confidence: Number(lastIdentification.confidence || 0)
+    } : null,
+    research: lastResearch ? {
+      low: Number(lastResearch.low || 0),
+      high: Number(lastResearch.high || 0),
+      median: Number(lastResearch.median || 0),
+      sources: Array.isArray(lastResearch.sources) ? lastResearch.sources.slice(0,8) : []
+    } : null,
+    created: currentItem?.created || now
+  };
+}
+
+function upsertLocalSavedItem(snapshot) {
+  const inv = readLocalInventory();
+  const index = inv.findIndex(x => x.savedId && x.savedId === snapshot.savedId);
+  if (index >= 0) inv[index] = snapshot;
+  else inv.unshift(snapshot);
+  writeLocalInventory(inv.slice(0, 300));
+}
+
+async function saveItem() {
+  const snapshot = buildSaveSnapshot();
+  const status = els('saveStatus');
+  if (!snapshot) {
+    if (status) status.textContent = 'Enter or identify an item first.';
+    return;
+  }
+
+  const button = els('saveCurrentBtn');
+  if (button) button.disabled = true;
+  if (status) status.textContent = 'Saving…';
+
+  // Local persistence is the guaranteed first save.
+  try {
+    upsertLocalSavedItem(snapshot);
+    currentItem = { ...(currentItem || {}), ...snapshot };
+  } catch (error) {
+    if (button) button.disabled = false;
+    if (status) status.textContent = `Save failed: ${error.message}`;
+    return;
+  }
+
+  let cloudMessage = '';
+  if (cloudAccount()) {
+    try {
       await cloudRequest('scrap_items', {
         method: 'POST',
         headers: { Prefer: 'return=representation' },
-        body: JSON.stringify(itemToCloudRow(currentItem))
+        body: JSON.stringify(itemToCloudRow(snapshot))
       });
-    } else {
-      const inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
-      inv.push(currentItem);
-      localStorage.setItem('valueScannerInventory', JSON.stringify(inv));
+      cloudMessage = ' • cloud synced';
+    } catch (error) {
+      cloudMessage = ' • saved on this device; cloud sync will need retry';
     }
-    await renderInventory();
-    window.scrapAnalytics?.track('item_saved', { category: currentItem.category });
-  } catch (error) {
-    alert(`Save failed: ${error.message}`);
   }
+
+  await renderInventory();
+  if (status) status.textContent = `Saved: ${snapshot.item}${cloudMessage}`;
+  window.scrapAnalytics?.track('item_saved', { category: snapshot.category });
+  if (button) button.disabled = false;
 }
 
 async function clearInventory() {
@@ -766,23 +862,25 @@ async function clearInventory() {
 }
 
 async function renderInventory() {
-  let inv = [];
-  try {
-    if (cloudAccount()) {
+  const localInv = readLocalInventory();
+  let inv = [...localInv];
+  let cloudWarning = '';
+
+  if (cloudAccount()) {
+    try {
       const rows = await cloudRequest('scrap_items?select=*&order=created_at.desc', { method: 'GET' });
-      inv = Array.isArray(rows) ? rows.map(cloudRowToItem) : [];
-    } else {
-      inv = JSON.parse(localStorage.getItem('valueScannerInventory') || '[]');
+      const cloudInv = Array.isArray(rows) ? rows.map(cloudRowToItem) : [];
+      const seen = new Set(cloudInv.map(x => x.savedId).filter(Boolean));
+      inv = [...cloudInv, ...localInv.filter(x => !x.savedId || !seen.has(x.savedId))];
+    } catch (error) {
+      cloudWarning = '<div class="action warningBox"><b>Cloud sync unavailable.</b><br>Showing items saved on this device.</div>';
     }
-  } catch (error) {
-    els('inventory').innerHTML = `<div class="action warningBox"><b>Inventory sync error:</b> ${error.message}</div>`;
-    return;
   }
 
   const totalFast = inv.reduce((sum, x) => sum + Number(x.fastPrice || 0), 0);
   const totalHold = inv.reduce((sum, x) => sum + Number(x.holdPrice || 0), 0);
   const storageLabel = cloudAccount() ? 'Cloud inventory' : 'Admin local inventory';
-  els('inventory').innerHTML = `<div class="action"><b>${storageLabel}</b><br><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> ${totalFast}<br><b>Hold-out total:</b> ${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list ${x.fastPrice} • priority ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}${x.listingText ? '<br><span class="tiny">Listing text saved</span>' : ''}<br><small>${x.created}</small></div>`).join('')}`;
+  els('inventory').innerHTML = `${cloudWarning}<div class="action"><b>${storageLabel}</b><br><b>Saved items:</b> ${inv.length}<br><b>Fast-sale total:</b> ${totalFast}<br><b>Hold-out total:</b> ${totalHold}</div>${inv.map(x => `<div class="item"><b>${x.item}</b><br>${x.category} • list ${x.fastPrice} • priority ${x.score}/100${x.photo ? `<br>Photo: ${x.photo}` : ''}${x.listingText ? '<br><span class="tiny">Listing text saved</span>' : ''}<br><small>${x.created}</small></div>`).join('')}`;
 }
 
 const installBtn = els('installBtn');
