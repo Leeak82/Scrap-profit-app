@@ -1147,6 +1147,7 @@ app.listen(PORT, () => {
   console.log(`Subscription billing: ${stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY) ? `CONFIGURED (${stripeMode})` : 'NOT CONFIGURED'}`);
   console.log(`Admin login: ${adminConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
   console.log(`Customer accounts: ${supabaseConfigured ? 'CONFIGURED' : 'NOT CONFIGURED'}`);
+  console.log(`Automatic vision identification: ${visionConfigured ? `CONFIGURED (${GROQ_VISION_MODEL})` : 'NOT CONFIGURED'}`);
   billingSelfTest().catch(error => console.error(`Billing self-test failed: ${error.message}`));
   providerSelfTest().catch(error => console.error(`Provider self-test failed: ${error.message}`));
 });
