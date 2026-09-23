@@ -1,0 +1,29 @@
+name: Make repository private
+
+on:
+  push:
+    paths:
+      - '.github/workflows/make-private.yml'
+
+permissions: write-all
+
+jobs:
+  make-private:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Change repository visibility
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status=$(curl -sS -o /tmp/response.json -w "%{http_code}" \
+            -X PATCH \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}" \
+            -d '{"visibility":"private"}')
+          echo "HTTP status: $status"
+          if [ "$status" != "200" ]; then
+            cat /tmp/response.json
+            exit 1
+          fi
