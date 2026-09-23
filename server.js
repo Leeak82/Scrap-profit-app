@@ -47,6 +47,9 @@ const BRAVE_API_KEY = process.env.BRAVE_API_KEY || '';
 const SERPAPI_KEY = process.env.SERPAPI_KEY || '';
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || '';
 const GOOGLE_CX = process.env.GOOGLE_CX || '';
+const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
+const visionConfigured = Boolean(GROQ_API_KEY);
 
 const providerConfig = {
   serpapi: Boolean(SERPAPI_KEY),
@@ -89,7 +92,7 @@ app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), (req
   }
 });
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 
 
 
@@ -124,6 +127,7 @@ const ANALYTICS_EVENTS = new Set([
   'checkout_started',
   'subscription_activated',
   'photo_uploaded',
+  'photo_identified',
   'lens_opened',
   'ebay_sold_opened',
   'value_analyzed',
@@ -916,12 +920,147 @@ async function searchGoogleCustom(query, limit = 10) {
   })), 'Google Custom Search');
 }
 
+
+const IDENTIFY_CATEGORIES = new Set(['general', 'tools', 'auto', 'electronics', 'collectibles', 'furniture', 'jewelry', 'scrap']);
+
+function normalizeIdentification(raw = {}) {
+  const category = IDENTIFY_CATEGORIES.has(String(raw.category || '').toLowerCase())
+    ? String(raw.category).toLowerCase()
+    : 'general';
+  const itemName = String(raw.itemName || raw.searchQuery || '').trim().slice(0, 180);
+  return {
+    itemName,
+    searchQuery: String(raw.searchQuery || itemName).trim().slice(0, 180),
+    brand: String(raw.brand || '').trim().slice(0, 100),
+    model: String(raw.model || '').trim().slice(0, 100),
+    upc: String(raw.upc || '').replace(/\D/g, '').slice(0, 18),
+    category,
+    confidence: Math.max(0, Math.min(1, Number(raw.confidence || 0))),
+    visibleText: Array.isArray(raw.visibleText)
+      ? raw.visibleText.map(x => String(x).trim()).filter(Boolean).slice(0, 12)
+      : [],
+    notes: String(raw.notes || '').trim().slice(0, 300)
+  };
+}
+
+async function lookupUpcItem(barcode) {
+  const upc = String(barcode || '').replace(/\D/g, '');
+  if (upc.length < 8 || upc.length > 14) return null;
+  const url = new URL('https://api.upcitemdb.com/prod/trial/lookup');
+  url.searchParams.set('upc', upc);
+  const response = await fetch(url, { headers: { Accept: 'application/json' } });
+  if (!response.ok) return null;
+  const data = await response.json().catch(() => null);
+  const item = data?.items?.[0];
+  if (!item?.title) return null;
+  return normalizeIdentification({
+    itemName: item.title,
+    searchQuery: [item.brand, item.title].filter(Boolean).join(' '),
+    brand: item.brand || '',
+    model: item.model || '',
+    upc: item.upc || item.ean || upc,
+    category: 'general',
+    confidence: 0.98,
+    visibleText: [],
+    notes: 'Matched from scanned barcode using UPCitemdb.'
+  });
+}
+
+async function identifyWithGroq(imageDataUrl, barcode = '') {
+  if (!GROQ_API_KEY) throw new Error('Automatic visual identification is not configured');
+  const prompt = [
+    'Identify the exact resale item in this photo as accurately as the visible evidence allows.',
+    'Read labels, logos, model numbers, part numbers and packaging text.',
+    barcode ? `A barcode detector also read this value: ${barcode}.` : '',
+    'Return one JSON object only with these keys:',
+    'itemName, searchQuery, brand, model, upc, category, confidence, visibleText, notes.',
+    'category must be one of: general, tools, auto, electronics, collectibles, furniture, jewelry, scrap.',
+    'itemName should be the concise marketplace-ready product name.',
+    'searchQuery should include brand + model/part number when supported by the image.',
+    'confidence must be a number from 0 to 1.',
+    'visibleText must be an array of short strings actually visible in the photo.',
+    'Do not invent a brand, model, UPC, specification, or product variant. Use empty strings when unknown.'
+  ].filter(Boolean).join('\n');
+
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: GROQ_VISION_MODEL,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: imageDataUrl } }
+        ]
+      }],
+      temperature: 0.1,
+      max_completion_tokens: 600,
+      reasoning_effort: 'none',
+      response_format: { type: 'json_object' }
+    })
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `Vision identification failed (${response.status})`);
+  }
+  const content = data?.choices?.[0]?.message?.content;
+  if (!content) throw new Error('Vision model returned no identification');
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new Error('Vision model returned invalid identification data');
+  }
+  const identification = normalizeIdentification(parsed);
+  if (!identification.itemName) throw new Error('Could not identify the item confidently enough');
+  return identification;
+}
+
+app.post('/api/identify', requireSubscription, async (req, res) => {
+  try {
+    const imageDataUrl = String(req.body?.imageDataUrl || '');
+    const barcode = String(req.body?.barcode || '').replace(/\D/g, '').slice(0, 18);
+    if (!/^data:image\/(?:jpeg|jpg|png|webp);base64,/i.test(imageDataUrl)) {
+      return res.status(400).json({ ok: false, error: 'A JPEG, PNG, or WebP photo is required' });
+    }
+    if (imageDataUrl.length > 4_500_000) {
+      return res.status(413).json({ ok: false, error: 'Photo is too large to identify' });
+    }
+
+    if (barcode) {
+      const barcodeMatch = await lookupUpcItem(barcode).catch(() => null);
+      if (barcodeMatch) {
+        return res.json({ ok: true, provider: 'upcitemdb', model: null, barcode, identification: barcodeMatch });
+      }
+    }
+
+    const identification = await identifyWithGroq(imageDataUrl, barcode);
+    return res.json({
+      ok: true,
+      provider: 'groq',
+      model: GROQ_VISION_MODEL,
+      barcode: barcode || identification.upc || '',
+      identification
+    });
+  } catch (error) {
+    const status = !visionConfigured ? 503 : 502;
+    res.status(status).json({ ok: false, error: error.message, visionConfigured });
+  }
+});
+
 app.get('/health', (req, res) => {
   res.json({
     ok: true,
     version: APP_VERSION,
     providers: providerConfig,
     liveSearchReady: Object.values(providerConfig).some(Boolean),
+    visionConfigured,
+    visionModel: visionConfigured ? GROQ_VISION_MODEL : null,
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     billingMode: stripeConfigured ? stripeMode : null,
     adminConfigured,
