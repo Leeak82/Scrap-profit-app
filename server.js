@@ -1549,9 +1549,14 @@ function photoEvidenceCanStandAlone(candidate) {
     candidate.model
   ].filter(Boolean).join(' ').toLowerCase();
 
+  const modelText = String(candidate.model || '').trim().toLowerCase();
+  const brandText = String(candidate.brand || '').trim().toLowerCase();
   const textMatch = (candidate.visibleText || []).some(value => {
     const t = String(value || '').trim().toLowerCase();
-    return t.length >= 3 && (haystack.includes(t) || t.includes(String(candidate.model || '').toLowerCase()) || t.includes(String(candidate.brand || '').toLowerCase()));
+    if (t.length < 3) return false;
+    return haystack.includes(t)
+      || (modelText.length >= 3 && (t.includes(modelText) || modelText.includes(t)))
+      || (brandText.length >= 3 && (t.includes(brandText) || brandText.includes(t)));
   });
 
   const detailedPhoto = String(candidate.visualDescription || '').trim().length >= 80;
