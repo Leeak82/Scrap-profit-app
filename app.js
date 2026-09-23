@@ -347,6 +347,28 @@ async function autoResearchItem(identified) {
   }
 }
 
+async function checkCurrentComps() {
+  const itemName = itemNameValue();
+  if (!itemName) {
+    alert('Enter or identify an item name first.');
+    return;
+  }
+
+  const button = els('checkCompsBtn');
+  if (button) button.disabled = true;
+
+  try {
+    await autoResearchItem({
+      itemName,
+      searchQuery: itemName,
+      category: els('category')?.value || 'general',
+      visibleText: []
+    });
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function copyListingAndOpen(platform) {
   if (!currentItem) analyze();
   const post = currentItem?.listingText || '';
@@ -414,7 +436,9 @@ async function identifyPhoto() {
       identified.brand ? `Brand: <b>${identified.brand}</b>` : '',
       identified.model ? `Model: <b>${identified.model}</b>` : '',
       (identified.upc || barcode) ? `UPC/barcode: <b>${identified.upc || barcode}</b>` : '',
-      Number.isFinite(Number(identified.confidence)) ? `Confidence: <b>${Math.round(Number(identified.confidence) * 100)}%</b>` : ''
+      identified.verified && Number.isFinite(Number(identified.confidence))
+        ? `Verified confidence: <b>${Math.round(Number(identified.confidence) * 100)}%</b>`
+        : ''
     ].filter(Boolean);
 
     const sourceLinks = (identified.evidenceSources || []).slice(0, 3).map(source => {
@@ -425,12 +449,12 @@ async function identifyPhoto() {
 
     if (!identified.verified) {
       setIdentifyStatus(
-        `<b>Unverified candidate:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>Pricing and listing generation were stopped because the identity was not verified.</small>`,
+        `<b>Unverified candidate:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>The identity could not be independently verified, so the app did not auto-price it. You can correct the item name and tap Check Current Comps.</small>`,
         true
       );
       if (els('researchStatus')) {
         els('researchStatus').className = 'action warningBox';
-        els('researchStatus').innerHTML = '<b>Pricing paused.</b><br>The app will not price or build a listing from an unverified product guess.';
+        els('researchStatus').innerHTML = '<b>Automatic pricing paused.</b><br>Correct or accept the item name, then tap <b>Check Current Comps</b> to research that exact name.';
       }
       return;
     }
@@ -503,7 +527,7 @@ function handlePhoto(event) {
     <img src="${url}" alt="Selected item photo" />
     <div class="action">
       <b>Photo loaded.</b><br>
-      Tap <b>Identify Item Automatically</b>. The app analyzes this exact photo, reads visible labels/model numbers and barcodes, then fills the item name for you.
+      Tap <b>Identify + Price + Build Listing</b>. The app analyzes the photo first, then verifies the identity before automatic pricing.
     </div>`;
   buildLinks();
 }
