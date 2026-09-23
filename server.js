@@ -23,7 +23,10 @@ const STRIPE_CURRENCY = String(process.env.STRIPE_CURRENCY || 'usd').toLowerCase
 
 const SUPABASE_URL = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const SUPABASE_PUBLISHABLE_KEY = String(process.env.SUPABASE_PUBLISHABLE_KEY || '');
+const ANALYTICS_INGEST_SECRET = String(process.env.ANALYTICS_INGEST_SECRET || '');
 const supabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY);
+const analyticsConfigured = Boolean(supabaseConfigured && ANALYTICS_INGEST_SECRET);
+const analyticsAttempts = new Map();
 
 const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || '').trim();
 const ADMIN_PASSWORD_SALT = String(process.env.ADMIN_PASSWORD_SALT || '').trim();
@@ -104,6 +107,80 @@ async function stripeRequest(pathname, { method = 'GET', form = null } = {}) {
   return data;
 }
 
+
+const ANALYTICS_EVENTS = new Set([
+  'page_view',
+  'login_success',
+  'signup_success',
+  'checkout_started',
+  'subscription_activated',
+  'photo_uploaded',
+  'lens_opened',
+  'ebay_sold_opened',
+  'value_analyzed',
+  'item_saved'
+]);
+
+function analyticsRateAllowed(req) {
+  const key = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+  const now = Date.now();
+  const current = analyticsAttempts.get(key);
+  if (!current || now - current.startedAt > 60 * 1000) {
+    analyticsAttempts.set(key, { startedAt: now, attempts: 1 });
+    return true;
+  }
+  current.attempts += 1;
+  return current.attempts <= 120;
+}
+
+function sameOriginAnalyticsRequest(req) {
+  const origin = String(req.headers.origin || '').trim();
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === req.get('host');
+  } catch {
+    return false;
+  }
+}
+
+function analyticsMetadata(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value)
+      .slice(0, 12)
+      .filter(([key]) => /^[a-zA-Z0-9_]{1,40}$/.test(key))
+      .map(([key, raw]) => {
+        if (typeof raw === 'boolean' || typeof raw === 'number') return [key, raw];
+        return [key, String(raw ?? '').slice(0, 120)];
+      })
+  );
+}
+
+function analyticsReferrerHost(raw) {
+  try {
+    return raw ? new URL(String(raw)).host.slice(0, 255) : '';
+  } catch {
+    return '';
+  }
+}
+
+async function analyticsRpc(functionName, body) {
+  if (!analyticsConfigured) throw new Error('Analytics is not configured');
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${functionName}`, {
+    method: 'POST',
+    headers: {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      'Content-Type': 'application/json',
+      'x-analytics-key': ANALYTICS_INGEST_SECRET
+    },
+    body: JSON.stringify(body)
+  });
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!response.ok) throw new Error(data?.message || data?.error || `Analytics request failed (${response.status})`);
+  return data;
+}
 
 async function getSupabaseUser(req) {
   if (!supabaseConfigured) return null;
@@ -452,7 +529,7 @@ app.get(['/', '/index.html'], (req, res) => {
   res.sendFile(path.join(ROOT_DIR, 'index.html'));
 });
 
-for (const asset of ['style.css', 'gate.js', 'manifest.json', 'icon.svg', 'sw.js']) {
+for (const asset of ['style.css', 'gate.js', 'analytics.js', 'manifest.json', 'icon.svg', 'sw.js']) {
   app.get(`/${asset}`, (req, res) => res.sendFile(path.join(ROOT_DIR, asset)));
 }
 
@@ -488,6 +565,47 @@ app.post('/api/admin/login', (req, res) => {
 app.post('/api/admin/logout', (req, res) => {
   clearAdminCookie(req, res);
   res.json({ ok: true });
+});
+
+app.post('/api/analytics/event', async (req, res) => {
+  if (!analyticsConfigured) return res.status(204).end();
+  if (!sameOriginAnalyticsRequest(req)) return res.status(403).json({ ok: false, error: 'Cross-origin analytics rejected' });
+  if (!analyticsRateAllowed(req)) return res.status(429).json({ ok: false, error: 'Analytics rate limit reached' });
+
+  const eventName = String(req.body?.event || '').trim();
+  const sessionKey = String(req.body?.sessionKey || '').trim();
+  if (!ANALYTICS_EVENTS.has(eventName)) return res.status(400).json({ ok: false, error: 'Unknown analytics event' });
+  if (sessionKey.length < 8 || sessionKey.length > 128) return res.status(400).json({ ok: false, error: 'Invalid analytics session' });
+
+  try {
+    const user = await getSupabaseUser(req);
+    await analyticsRpc('scrap_analytics_ingest', {
+      p_event_name: eventName,
+      p_session_key: sessionKey,
+      p_user_id: user?.id || null,
+      p_path: String(req.body?.path || '').slice(0, 256),
+      p_platform: String(req.body?.platform || 'unknown').slice(0, 32),
+      p_referrer_host: analyticsReferrerHost(req.body?.referrer),
+      p_metadata: analyticsMetadata(req.body?.metadata)
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    console.warn(`Analytics ingest failed: ${error.message}`);
+    res.status(202).json({ ok: false });
+  }
+});
+
+app.get('/api/admin/analytics', async (req, res) => {
+  if (!readAdminUsername(req)) return res.status(401).json({ ok: false, error: 'Admin access required' });
+  if (!analyticsConfigured) return res.status(503).json({ ok: false, error: 'Analytics is not configured' });
+
+  const days = Math.max(1, Math.min(Number(req.query.days || 7), 90));
+  try {
+    const summary = await analyticsRpc('scrap_analytics_summary', { p_days: days });
+    res.json({ ok: true, summary });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
 });
 
 app.get('/api/public-config', (req, res) => {
@@ -796,7 +914,8 @@ app.get('/health', (req, res) => {
     billingConfigured: Boolean(stripeConfigured && (STRIPE_PRICE_MONTHLY || STRIPE_PRICE_YEARLY)),
     billingMode: stripeConfigured ? stripeMode : null,
     adminConfigured,
-    supabaseConfigured
+    supabaseConfigured,
+    analyticsConfigured
   });
 });
 
