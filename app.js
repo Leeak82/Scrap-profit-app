@@ -3,6 +3,7 @@ let currentItem = null;
 let deferredPrompt = null;
 let selectedPhotoName = '';
 let selectedPhotoFile = null;
+let selectedPhotoUrl = '';
 
 function cloudAccount() {
   const account = window.scrapAccount || {};
@@ -151,7 +152,7 @@ async function checkBackend() {
   }
 }
 
-async function prepareShareImage(file) {
+async function prepareIdentificationImage(file) {
   try {
     const bitmap = await createImageBitmap(file);
     const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
@@ -162,7 +163,7 @@ async function prepareShareImage(file) {
     canvas.height = height;
     canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
     bitmap.close?.();
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.78));
     if (!blob) throw new Error('Image conversion failed');
     return new File([blob], 'item-photo.jpg', { type: 'image/jpeg' });
   } catch {
@@ -170,45 +171,100 @@ async function prepareShareImage(file) {
   }
 }
 
-function openLensFallback() {
-  const lensUrl = 'https://lens.google.com/';
-  const opened = window.open(lensUrl, '_blank', 'noopener');
-  if (!opened) window.location.href = lensUrl;
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read the selected photo'));
+    reader.readAsDataURL(file);
+  });
 }
 
-async function openGoogleLensPhoto() {
+async function detectBarcode(file) {
+  if (!('BarcodeDetector' in window)) return '';
+  try {
+    const supported = await BarcodeDetector.getSupportedFormats();
+    const preferred = ['upc_a', 'upc_e', 'ean_13', 'ean_8', 'code_128'].filter(x => supported.includes(x));
+    if (!preferred.length) return '';
+    const detector = new BarcodeDetector({ formats: preferred });
+    const bitmap = await createImageBitmap(file);
+    const results = await detector.detect(bitmap);
+    bitmap.close?.();
+    return String(results?.[0]?.rawValue || '').replace(/\D/g, '').slice(0, 18);
+  } catch {
+    return '';
+  }
+}
+
+function setIdentifyStatus(html, warning = false) {
+  const status = els('identifyStatus');
+  if (!status) return;
+  status.classList.remove('hidden');
+  status.className = warning ? 'action warningBox' : 'action';
+  status.innerHTML = html;
+}
+
+async function identifyPhoto() {
   if (!selectedPhotoFile) {
     alert('Take or upload a photo first.');
     return;
   }
 
-  window.scrapAnalytics?.track('lens_opened');
+  const button = els('identifyBtn');
+  if (button) button.disabled = true;
+  setIdentifyStatus('<b>Identifying item…</b><br>Reading the photo, labels, model numbers, and barcode if present.');
 
   try {
-    const shareFile = await prepareShareImage(selectedPhotoFile);
-    const shareData = {
-      files: [shareFile],
-      title: 'Identify this item',
-      text: 'Identify this exact item from the photo.'
-    };
+    const prepared = await prepareIdentificationImage(selectedPhotoFile);
+    const [imageDataUrl, barcode] = await Promise.all([
+      fileToDataUrl(prepared),
+      detectBarcode(prepared)
+    ]);
 
-    if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [shareFile] }))) {
-      await navigator.share(shareData);
-      return;
+    const response = await fetch('/api/identify', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageDataUrl, barcode })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) throw new Error(data.error || `Identification failed (${response.status})`);
+
+    const identified = data.identification || {};
+    const name = String(identified.searchQuery || identified.itemName || '').trim();
+    if (!name) throw new Error('No usable product name was returned');
+
+    els('itemName').value = name;
+    if (identified.category && [...els('category').options].some(o => o.value === identified.category)) {
+      els('category').value = identified.category;
     }
+    currentItem = null;
+    buildLinks();
+    window.scrapAnalytics?.track('photo_identified', {
+      provider: data.provider || 'unknown',
+      category: identified.category || 'general'
+    });
 
-    openLensFallback();
-    alert('Your browser cannot hand the photo directly to another app. Google Lens opened instead; tap its image upload button and choose the same photo.');
+    const detailBits = [
+      identified.brand ? `Brand: <b>${identified.brand}</b>` : '',
+      identified.model ? `Model: <b>${identified.model}</b>` : '',
+      (identified.upc || barcode) ? `UPC/barcode: <b>${identified.upc || barcode}</b>` : '',
+      Number.isFinite(Number(identified.confidence)) ? `Confidence: <b>${Math.round(Number(identified.confidence) * 100)}%</b>` : ''
+    ].filter(Boolean);
+
+    setIdentifyStatus(
+      `<b>Identified:</b> ${identified.itemName || name}<br>${detailBits.join(' • ')}${identified.notes ? `<br><small>${identified.notes}</small>` : ''}<br><small>The item name field was filled automatically. Verify a visible model/part number before listing when exact variant matters.</small>`
+    );
   } catch (error) {
-    if (error?.name === 'AbortError') return;
-    openLensFallback();
-    alert('The phone share handoff was unavailable. Google Lens opened instead; tap its image upload button and choose the same photo.');
+    setIdentifyStatus(`<b>Automatic identification failed.</b><br>${error.message}`, true);
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 
 function openTool(type) {
   if (type === 'googleLens' || type === 'googleApp') {
-    openGoogleLensPhoto();
+    window.open('https://lens.google.com/', '_blank', 'noopener');
     return;
   }
 
@@ -247,18 +303,20 @@ function handlePhoto(event) {
   if (!file) return;
   selectedPhotoName = file.name;
   selectedPhotoFile = file;
+  if (selectedPhotoUrl) URL.revokeObjectURL(selectedPhotoUrl);
+  selectedPhotoUrl = URL.createObjectURL(file);
   currentItem = null;
   window.scrapAnalytics?.track('photo_uploaded', {
     type: String(file.type || 'unknown').slice(0, 40)
   });
   if (els('itemName')) els('itemName').value = '';
-  const url = URL.createObjectURL(file);
+  const url = selectedPhotoUrl;
   box.classList.remove('hidden');
   box.innerHTML = `
     <img src="${url}" alt="Selected item photo" />
     <div class="action">
       <b>Photo loaded.</b><br>
-      Tap <b>Identify This Photo</b>. On supported phones, the photo opens in the native share sheet so you can send it to Google/Lens without using Google's blocked web-upload endpoint. If sharing is unavailable, Lens opens normally and you can choose the same photo. Then enter the best item name below; eBay checks use that name.
+      Tap <b>Identify Item Automatically</b>. The app analyzes this exact photo, reads visible labels/model numbers and barcodes, then fills the item name for you.
     </div>`;
   buildLinks();
 }
