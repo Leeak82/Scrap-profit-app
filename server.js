@@ -1169,6 +1169,105 @@ function normalizeResearch(raw = {}) {
   };
 }
 
+
+function decodeXmlText(value = '') {
+  return String(value)
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function bingRssSearch(query, limit = 10) {
+  const url = new URL('https://www.bing.com/search');
+  url.searchParams.set('q', query);
+  url.searchParams.set('format', 'rss');
+
+  const response = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; ScrapAppAI/1.0)',
+      Accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+    },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error(`Fallback search failed (${response.status})`);
+  const xml = await response.text();
+  const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, limit).map(match => {
+    const block = match[1];
+    const title = decodeXmlText((block.match(/<title>([\s\S]*?)<\/title>/i) || [,''])[1]);
+    const link = decodeXmlText((block.match(/<link>([\s\S]*?)<\/link>/i) || [,''])[1]);
+    const description = decodeXmlText((block.match(/<description>([\s\S]*?)<\/description>/i) || [,''])[1]);
+    return { title, url: /^https?:\/\//i.test(link) ? link : '', description };
+  }).filter(item => item.title || item.url || item.description);
+  return items;
+}
+
+async function bingFallbackResearch(itemName, context = {}, originalPrompt = '') {
+  const cleanName = clampText(itemName, 220);
+  const queries = [
+    cleanName,
+    `"${cleanName}" price`,
+    `"${cleanName}" ebay OR mercari OR marketplace`
+  ];
+
+  const settled = await Promise.allSettled(queries.map(query => bingRssSearch(query, 10)));
+  const merged = [];
+  const seen = new Set();
+  for (const result of settled) {
+    if (result.status !== 'fulfilled') continue;
+    for (const item of result.value) {
+      const key = item.url || `${item.title}|${item.description}`;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+      if (merged.length >= 18) break;
+    }
+    if (merged.length >= 18) break;
+  }
+
+  if (!merged.length) throw new Error('Fallback web search returned no results');
+
+  const evidence = merged.map((item, index) =>
+    `[${index + 1}] ${item.title}\nURL: ${item.url}\nSnippet: ${item.description}`
+  ).join('\n\n');
+
+  const prompt = [
+    'Use ONLY the live Bing search evidence below. Do not claim access to any page or price that is not present in this evidence.',
+    'Treat snippets as leads, not guaranteed facts. Cross-check matching brand/model/function across multiple results when possible.',
+    originalPrompt || `Research the current resale market for "${cleanName}".`,
+    'If exact sold prices are unavailable, clearly distinguish current asking/search evidence from sold evidence.',
+    'Preserve useful source URLs exactly as supplied.',
+    'LIVE BING SEARCH EVIDENCE:',
+    evidence
+  ].join('\n\n');
+
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: activeVisionModel || GROQ_VISION_MODEL,
+      messages: [{ role: 'user', content: prompt }],
+      temperature: 0.1,
+      max_completion_tokens: 1600,
+      reasoning_effort: 'low'
+    })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.error?.message || `Fallback evidence analysis failed (${response.status})`);
+  const text = data?.choices?.[0]?.message?.content || '';
+  if (!text.trim()) throw new Error('Fallback evidence analysis returned no content');
+
+  return { text, model: `bing-rss+${activeVisionModel || GROQ_VISION_MODEL}`, fallback: true };
+}
+
 async function groqBrowserResearch(itemName, context = {}, customPrompt = '') {
   if (!GROQ_API_KEY) throw new Error('Live resale research is not configured');
   const condition = clampText(context.condition || 'used / good', 80);
@@ -1221,7 +1320,12 @@ async function groqBrowserResearch(itemName, context = {}, customPrompt = '') {
       if (![400, 403, 404].includes(Number(error.status || 0))) break;
     }
   }
-  throw new Error(errors.join(' | ') || 'No Groq browser-search model was available');
+  try {
+    return await bingFallbackResearch(itemName, context, customPrompt || prompt);
+  } catch (fallbackError) {
+    const primary = errors.join(' | ') || 'Groq browser search unavailable';
+    throw new Error(`${primary} | fallback: ${fallbackError.message}`);
+  }
 }
 
 async function structureResaleResearch(itemName, researchText, context = {}) {
@@ -1279,7 +1383,7 @@ app.post('/api/research', requireSubscription, async (req, res) => {
     const research = await structureResaleResearch(itemName, live.text, context);
     return res.json({
       ok: true,
-      provider: 'groq-browser-search',
+      provider: live.fallback ? 'bing-rss+qwen' : 'groq-browser-search',
       researchModel: live.model,
       research,
       researchText: live.text.slice(0, 12000)
