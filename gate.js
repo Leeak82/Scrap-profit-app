@@ -4,6 +4,10 @@ const accountBar = document.getElementById('accountBar');
 const gateStatus = document.getElementById('gateStatus');
 const monthlyButton = document.getElementById('monthlySubscribe');
 const yearlyButton = document.getElementById('yearlySubscribe');
+const showAdminLoginButton = document.getElementById('showAdminLogin');
+const adminLoginForm = document.getElementById('adminLoginForm');
+const adminLoginStatus = document.getElementById('adminLoginStatus');
+let currentIsAdmin = false;
 
 function formatPrice(price) {
   if (!price || price.amount == null) return 'Unavailable';
@@ -69,11 +73,13 @@ function loadProtectedApp() {
   document.body.appendChild(script);
 }
 
-async function showSubscriber(plan) {
+async function showSubscriber(plan, isAdmin = false) {
+  currentIsAdmin = Boolean(isAdmin);
   gate.classList.add('hidden');
   appShell.classList.remove('hidden');
   accountBar.classList.remove('hidden');
-  document.getElementById('accountPlan').textContent = plan ? `${plan} plan` : 'active subscription';
+  document.getElementById('accountPlan').textContent = currentIsAdmin ? 'admin' : (plan ? `${plan} plan` : 'active subscription');
+  document.getElementById('manageBilling').textContent = currentIsAdmin ? 'Admin Logout' : 'Manage Billing';
   loadProtectedApp();
 }
 
@@ -118,15 +124,50 @@ async function subscribe(plan) {
 
 async function manageBilling() {
   try {
+    if (currentIsAdmin) {
+      await requestJson('/api/admin/logout', { method: 'POST', body: '{}' });
+      location.reload();
+      return;
+    }
+
     const data = await requestJson('/api/billing/portal', { method: 'POST', body: '{}' });
     location.href = data.url;
   } catch (error) {
-    alert(`Billing portal error: ${error.message}`);
+    alert(`${currentIsAdmin ? 'Admin logout' : 'Billing portal'} error: ${error.message}`);
+  }
+}
+
+function toggleAdminLogin() {
+  adminLoginForm.classList.toggle('hidden');
+  if (!adminLoginForm.classList.contains('hidden')) {
+    document.getElementById('adminUsername').focus();
+  }
+}
+
+async function adminLogin(event) {
+  event.preventDefault();
+  const username = document.getElementById('adminUsername').value.trim();
+  const password = document.getElementById('adminPassword').value;
+  adminLoginStatus.textContent = 'Signing in...';
+
+  try {
+    await requestJson('/api/admin/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password })
+    });
+    adminLoginStatus.textContent = 'Admin access confirmed.';
+    document.getElementById('adminPassword').value = '';
+    const status = await requestJson('/api/subscription/status');
+    await showSubscriber(status.plan, status.admin);
+  } catch (error) {
+    adminLoginStatus.textContent = error.message;
   }
 }
 
 monthlyButton.addEventListener('click', () => subscribe('monthly'));
 yearlyButton.addEventListener('click', () => subscribe('yearly'));
+showAdminLoginButton.addEventListener('click', toggleAdminLogin);
+adminLoginForm.addEventListener('submit', adminLogin);
 document.getElementById('manageBilling').addEventListener('click', manageBilling);
 
 (async function boot() {
@@ -140,7 +181,7 @@ document.getElementById('manageBilling').addEventListener('click', manageBilling
   try {
     const status = await requestJson('/api/subscription/status');
     if (status.active) {
-      await showSubscriber(status.plan);
+      await showSubscriber(status.plan, status.admin);
       return;
     }
   } catch {}
