@@ -4,6 +4,8 @@ let deferredPrompt = null;
 let selectedPhotoName = '';
 let selectedPhotoFile = null;
 let selectedPhotoUrl = '';
+let lastResearch = null;
+let generatedListing = null;
 
 function cloudAccount() {
   const account = window.scrapAccount || {};
@@ -243,6 +245,110 @@ async function visionAvailability() {
   }
 }
 
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
+function conditionText() {
+  const select = els('condition');
+  return select?.options?.[select.selectedIndex]?.text || 'Good';
+}
+
+function safeSourceUrl(value) {
+  try {
+    const url = new URL(String(value || ''));
+    return /^https?:$/.test(url.protocol) ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function renderResearchStatus(research) {
+  const box = els('researchStatus');
+  if (!box) return;
+  const sources = (research.sources || []).slice(0, 5).map(source => {
+    const url = safeSourceUrl(source.url);
+    const label = escapeHtml(source.title || url || 'Source');
+    const price = Number(source.price || 0) > 0 ? ` • ${Math.round(Number(source.price))}` : '';
+    const status = source.status ? ` • ${escapeHtml(source.status)}` : '';
+    return url
+      ? `<a class="resultItem" href="${escapeHtml(url)}" target="_blank" rel="noopener"><span><b>${label}</b>${price}${status}</span></a>`
+      : `<div class="resultItem"><span><b>${label}</b>${price}${status}</span></div>`;
+  }).join('');
+  const range = research.low || research.high
+    ? `<b>Current realistic range:</b> ${Math.round(research.low || 0)}–${Math.round(research.high || 0)}<br>`
+    : '';
+  box.className = 'action';
+  box.innerHTML = `<b>Automatic market research complete.</b><br>${range}${escapeHtml(research.basis || '')}${sources ? `<div class="researchSources">${sources}</div>` : ''}`;
+}
+
+async function autoResearchItem(identified) {
+  const box = els('researchStatus');
+  if (box) {
+    box.className = 'action';
+    box.innerHTML = '<b>Researching current resale market…</b><br>Checking live web sources and building the listing.';
+  }
+
+  const itemName = String(identified.searchQuery || identified.itemName || itemNameValue()).trim();
+  try {
+    const response = await fetch('/api/research', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        itemName,
+        category: identified.category || els('category').value,
+        condition: conditionText(),
+        visibleText: identified.visibleText || []
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) throw new Error(data.error || `Market research failed (${response.status})`);
+
+    lastResearch = data.research || null;
+    if (!lastResearch) throw new Error('No structured market research returned');
+
+    if (lastResearch.canonicalName) els('itemName').value = lastResearch.canonicalName;
+    if (lastResearch.category && [...els('category').options].some(o => o.value === lastResearch.category)) {
+      els('category').value = lastResearch.category;
+    }
+    if (Number(lastResearch.low) > 0) els('lowComp').value = Math.round(Number(lastResearch.low));
+    if (Number(lastResearch.high) > 0) els('highComp').value = Math.round(Number(lastResearch.high));
+    generatedListing = {
+      title: lastResearch.title || lastResearch.canonicalName || els('itemName').value.trim(),
+      description: lastResearch.description || ''
+    };
+
+    renderResearchStatus(lastResearch);
+    analyze();
+    window.scrapAnalytics?.track('market_research_completed', {
+      category: lastResearch.category || els('category').value
+    });
+  } catch (error) {
+    if (box) {
+      box.className = 'action warningBox';
+      box.innerHTML = `<b>Live market research could not finish.</b><br>${escapeHtml(error.message)}<br><small>The item identification and local OCR are still available.</small>`;
+    }
+    analyze();
+  }
+}
+
+async function copyListingAndOpen(platform) {
+  if (!currentItem) analyze();
+  const post = currentItem?.listingText || '';
+  if (post) {
+    try { await navigator.clipboard.writeText(post); } catch {}
+  }
+  if (platform === 'facebook') {
+    window.open('https://www.facebook.com/marketplace/create/item/', '_blank', 'noopener');
+  } else if (platform === 'ebay') {
+    window.open('https://www.ebay.com/sl/sell', '_blank', 'noopener');
+  }
+}
+
 function setIdentifyStatus(html, warning = false) {
   const status = els('identifyStatus');
   if (!status) return;
@@ -301,8 +407,9 @@ async function identifyPhoto() {
     ].filter(Boolean);
 
     setIdentifyStatus(
-      `<b>Identified:</b> ${identified.itemName || name}<br>${detailBits.join(' • ')}${identified.notes ? `<br><small>${identified.notes}</small>` : ''}<br><small>The item name field was filled automatically. Verify a visible model/part number before listing when exact variant matters.</small>`
+      `<b>Identified:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}<br><small>Now researching current comps and building the listing automatically.</small>`
     );
+    await autoResearchItem(identified);
   } catch (error) {
     setIdentifyStatus(`<b>Automatic identification failed.</b><br>${error.message}`, true);
   } finally {
@@ -354,6 +461,9 @@ function handlePhoto(event) {
   if (selectedPhotoUrl) URL.revokeObjectURL(selectedPhotoUrl);
   selectedPhotoUrl = URL.createObjectURL(file);
   currentItem = null;
+  lastResearch = null;
+  generatedListing = null;
+  if (els('researchStatus')) { els('researchStatus').className = 'action hidden'; els('researchStatus').innerHTML = ''; }
   window.scrapAnalytics?.track('photo_uploaded', {
     type: String(file.type || 'unknown').slice(0, 40)
   });
@@ -461,7 +571,11 @@ function recommendation(score, fastPrice, category) {
 }
 
 function listingText(item, category, fastPrice, fairPrice) {
-  return `${item}\n\nPrice: $${fastPrice}\n\nGood storage-unit find. See photos for condition. I priced it based on current comparable listings for a faster local sale.\n\nDetails:\n- Category: ${category}\n- Condition: used / as shown\n- Estimated fair value: around $${fairPrice}\n- Pickup/local meet preferred\n\nMessage with questions. First reasonable offer gets it.`;
+  if (generatedListing?.description) {
+    const title = generatedListing.title || item;
+    return `${title}\n\nPrice: ${fastPrice}\n\n${generatedListing.description}\n\nPickup/local meet preferred. See photos for actual condition.`;
+  }
+  return `${item}\n\nPrice: ${fastPrice}\n\nUsed item as shown in photos. Pricing is based on current comparable listings found by the app.\n\nDetails:\n- Category: ${category}\n- Condition: used / as shown\n- Estimated fair value: around ${fairPrice}\n- Pickup/local meet preferred\n\nMessage with questions.`;
 }
 
 function analyze() {
@@ -527,7 +641,14 @@ function analyze() {
     </div>
     <div class="action"><div class="score ${scoreClass}">Listing Priority: ${score}/100</div><p>${recommendation(score, fastPrice, category)}</p><small>Priority is a resale-workflow heuristic, not a measured profit percentage or guarantee.</small></div>
     <div class="action"><b>What makes it better:</b><p>${tips.map(t => `• ${t}`).join('<br>')}</p></div>
-    <div class="action"><b>Marketplace post</b><div class="copyBox" id="postText">${post}</div><button onclick="copyPost()">Copy Post</button></div>`;
+    <div class="action"><b>Ready-to-post listing</b><div class="copyBox" id="postText">${escapeHtml(post)}</div>
+      <div class="grid two">
+        <button onclick="copyPost()">Copy Listing</button>
+        <button class="blue" onclick="copyListingAndOpen('facebook')">Copy + Open Marketplace</button>
+      </div>
+      <button class="ghost" onclick="copyListingAndOpen('ebay')">Copy + Open eBay Sell</button>
+      <small>Scrap App prepares the listing. Facebook still requires the final Marketplace publish step; eBay requires seller sign-in/OAuth to publish.</small>
+    </div>`;
   buildLinks();
 }
 
