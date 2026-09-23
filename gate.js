@@ -56,15 +56,15 @@ function saveSession(session) {
 async function supabaseFetch(path, options = {}) {
   const config = publicConfig?.supabase;
   if (!config?.url || !config?.publishableKey) throw new Error('Customer accounts are not configured');
+  const { accessToken, skipAuth = false, headers: extraHeaders = {}, ...fetchOptions } = options;
   const headers = {
     apikey: config.publishableKey,
     'Content-Type': 'application/json',
-    ...(options.headers || {})
+    ...extraHeaders
   };
-  if (options.accessToken || authSession?.access_token) {
-    headers.Authorization = `Bearer ${options.accessToken || authSession.access_token}`;
-  }
-  const response = await fetch(`${config.url}${path}`, { ...options, headers });
+  const token = skipAuth ? '' : (accessToken || authSession?.access_token || '');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`${config.url}${path}`, { ...fetchOptions, headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.msg || data.message || data.error_description || data.error || `Account request failed (${response.status})`);
   return data;
@@ -79,7 +79,7 @@ async function refreshSessionIfNeeded() {
     const data = await supabaseFetch('/auth/v1/token?grant_type=refresh_token', {
       method: 'POST',
       body: JSON.stringify({ refresh_token: authSession.refresh_token }),
-      accessToken: null
+      skipAuth: true
     });
     saveSession(data);
     return true;
@@ -110,7 +110,7 @@ async function customerLogin(email, password) {
   const data = await supabaseFetch('/auth/v1/token?grant_type=password', {
     method: 'POST',
     body: JSON.stringify({ email, password }),
-    accessToken: null
+    skipAuth: true
   });
   saveSession(data);
   authUser = data.user || await supabaseFetch('/auth/v1/user', { method: 'GET' });
