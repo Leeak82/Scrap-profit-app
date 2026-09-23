@@ -7,7 +7,7 @@ import path from 'path';
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-const APP_VERSION = '6.2.0';
+const APP_VERSION = '6.2.1';
 const RUN_PROVIDER_SELF_TEST = String(process.env.RUN_PROVIDER_SELF_TEST || '').toLowerCase() === 'true';
 const ROOT_DIR = process.cwd();
 
