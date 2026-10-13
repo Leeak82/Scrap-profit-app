@@ -6,6 +6,7 @@ import path from 'path';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const PAYWALL_ENABLED = String(process.env.PAYWALL_ENABLED || 'false').toLowerCase() === 'true';
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 const APP_VERSION = '6.3.1';
 const RUN_PROVIDER_SELF_TEST = String(process.env.RUN_PROVIDER_SELF_TEST || '').toLowerCase() === 'true';
@@ -433,6 +434,7 @@ function subscriptionIsActive(subscription) {
 }
 
 async function loadEntitlement(req) {
+  if (!PAYWALL_ENABLED) return { active: true, admin: false, plan: 'free' };
   const adminUsername = readAdminUsername(req);
   if (adminConfigured && adminUsername) {
     return { active: true, admin: true, plan: 'admin', username: adminUsername };
@@ -941,15 +943,16 @@ function normalizeIdentification(raw = {}) {
         url: /^https?:\/\//i.test(String(source?.url || '')) ? String(source.url).slice(0, 1000) : ''
       })).filter(source => source.title || source.url)
     : [];
-  const verified = Boolean(raw.verified);
-  const photoVerified = Boolean(raw.photoVerified);
+  const lowConfidence = Boolean(raw.lowConfidence);
+  const verified = lowConfidence ? false : Boolean(raw.verified);
+  const photoVerified = lowConfidence ? false : Boolean(raw.photoVerified);
   const visualConfidence = Math.max(0, Math.min(1, Number(raw.visualConfidence ?? raw.confidence ?? 0)));
   const rawConfidence = Math.max(0, Math.min(1, Number(raw.confidence || visualConfidence || 0)));
   const confidence = verified
     ? Math.min(rawConfidence || 0.5, evidenceSources.length >= 2 ? 0.95 : 0.78)
     : photoVerified
       ? Math.min(Math.max(rawConfidence, visualConfidence), 0.88)
-      : Math.min(rawConfidence || 0.25, 0.49);
+      : Math.min(rawConfidence || 0.25, lowConfidence ? 0.3 : 0.49);
   const itemName = String(raw.itemName || raw.searchQuery || '').trim().slice(0, 180);
   return {
     itemName,
@@ -962,7 +965,9 @@ function normalizeIdentification(raw = {}) {
     visualConfidence,
     visibleText,
     visualDescription: String(raw.visualDescription || '').trim().slice(0, 700),
-    selfVerified: Boolean(raw.selfVerified),
+    selfVerified: lowConfidence ? false : Boolean(raw.selfVerified),
+    lowConfidence,
+    lowConfidenceNote: lowConfidence ? 'Low confidence, check manually' : '',
     selfCheck: String(raw.selfCheck || '').trim().slice(0, 700),
     notes: String(raw.notes || '').trim().slice(0, 500),
     verified,
@@ -1876,10 +1881,11 @@ async function identifyWithoutCloudVision(ocrText = '', localLabels = []) {
       return normalizeIdentification({
         ...catalog,
         verified: false,
-        photoVerified: true,
-        confidence: Math.max(Number(catalog.confidence || 0), 0.68),
-        visualConfidence: 0.68,
-        selfVerified: true,
+        photoVerified: false,
+        lowConfidence: true,
+        confidence: 0.3,
+        visualConfidence: 0.3,
+        selfVerified: false,
         selfCheck: 'Visible text from the photo produced a matching retail catalog candidate.',
         verificationMethod: 'device-text+catalog',
         verificationReason: 'Cloud vision was unavailable; the item was resolved from device-read text and a product catalog match.',
@@ -1928,16 +1934,17 @@ async function identifyWithoutCloudVision(ocrText = '', localLabels = []) {
     brand:'',
     model:'',
     category,
-    confidence:photoVerified ? 0.7 : 0.45,
-    visualConfidence:photoVerified ? 0.7 : 0.45,
+    confidence:0.3,
+    visualConfidence:0.3,
+    lowConfidence:true,
     visibleText:cleanedOcr ? cleanedOcr.split(' ').slice(0,12) : [],
     visualDescription:labels.length ? `On-device visual labels: ${labels.join(', ')}` : '',
-    selfVerified:photoVerified,
+    selfVerified:false,
     selfCheck:photoVerified
       ? 'Device-side visual/text evidence was corroborated by multiple live search results.'
       : 'Device-side evidence produced a plausible candidate but not enough corroboration for high confidence.',
     verified:false,
-    photoVerified,
+    photoVerified:false,
     verificationMethod:'device-vision+web',
     verificationReason:photoVerified
       ? 'Cloud vision was unavailable, so the app used device-side visual classification/text plus independent web evidence.'

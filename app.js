@@ -504,7 +504,7 @@ async function identifyPhoto() {
 
     if (!identified.verified && !identified.photoVerified) {
       setIdentifyStatus(
-        `<b>Unverified candidate:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>The identity could not be independently verified, so the app did not auto-price it. You can correct the item name and tap Check Current Comps.</small>`,
+        `${identified.lowConfidence ? '<b>Low confidence, check manually.</b><br>' : ''}<b>Unverified candidate:</b> ${escapeHtml(identified.itemName || name)}<br>${detailBits.join(' • ')}${identified.verificationReason ? `<br>${escapeHtml(identified.verificationReason)}` : ''}${identified.notes ? `<br><small>${escapeHtml(identified.notes)}</small>` : ''}${sourceLinks ? `<br><small>${sourceLinks}</small>` : ''}<br><small>The identity could not be independently verified, so the app did not auto-price it. You can correct the item name and tap Check Current Comps.</small>`,
         true
       );
       if (els('researchStatus')) {
