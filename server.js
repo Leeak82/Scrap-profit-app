@@ -2055,6 +2055,17 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
         identification
       });
     } catch (visionError) {
+      // Prefer a second photo-capable model before degrading to OCR-only guesses.
+      const gemini = await identifyWithGemini(imageDataUrl, ocrText);
+      if (gemini?.itemName) {
+        return res.json({
+          ok: true,
+          provider: 'gemini-vision-fallback',
+          model: GEMINI_VISION_MODEL,
+          barcode: barcode || gemini.upc || '',
+          identification: gemini
+        });
+      }
       if (ocrText) {
         const textMatch = await searchUpcItemByText(ocrText).catch(() => null);
         if (textMatch) {
