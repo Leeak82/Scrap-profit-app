@@ -976,7 +976,7 @@ if (installBtn) {
   });
 }
 // Offline service-worker caching is intentionally disabled for subscription access control.
-els('photoInput').addEventListener('change', handlePhoto);
+window.scrapHandlePhoto = handlePhoto;
 ['itemName', 'category'].forEach(id => els(id).addEventListener('input', buildLinks));
 buildLinks();
 renderInventory();
