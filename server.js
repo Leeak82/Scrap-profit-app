@@ -552,7 +552,10 @@ app.get(['/', '/index.html'], (req, res) => {
 });
 
 for (const asset of ['style.css', 'gate.js', 'analytics.js', 'manifest.json', 'icon.svg', 'sw.js']) {
-  app.get(`/${asset}`, (req, res) => res.sendFile(path.join(ROOT_DIR, asset)));
+  app.get(`/${asset}`, (req, res) => {
+    if (asset === 'gate.js' || asset === 'sw.js') res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.sendFile(path.join(ROOT_DIR, asset));
+  });
 }
 
 app.get('/app.js', requireSubscription, (req, res) => {
