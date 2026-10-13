@@ -2101,8 +2101,24 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
           });
         }
       }
-      if (geminiError) throw new Error(`Primary vision: ${visionError.message}; ${geminiError.message}`);
-      throw visionError;
+      // Last resort: attempt existing local image classifier and independent catalog search.
+      // Do not claim a verified identity without corroborating evidence.
+      try {
+        const localLabels = await Promise.race([
+          classifyImageOnServer(imageDataUrl),
+          new Promise(resolve => setTimeout(() => resolve([]), 12000))
+        ]);
+        const identification = await Promise.race([
+          identifyWithoutCloudVision(ocrText, localLabels),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Local verification timed out')), 12000))
+        ]);
+        if (identification?.itemName) {
+          return res.json({ok:true,provider:'local-vision+catalog',model:'onnx-community/mobilenet_v2_1.0_224',barcode,identification});
+        }
+      } catch (localError) {
+        console.warn(`Local recognition fallback unavailable: ${localError.message}`);
+      }
+      throw new Error(`Cloud vision unavailable: ${visionError.message}. Gemini returned no identification. Local fallback found no supported identity.`);
     }
   } catch (error) {
     const status = !visionConfigured ? 503 : 502;
