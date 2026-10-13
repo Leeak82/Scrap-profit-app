@@ -180,13 +180,23 @@ async function activateCheckoutReturn() {
   }
 }
 
+window.scrapPhotoHandoff = input => {
+  const status = document.getElementById('photoHandoffStatus');
+  const file = input?.files?.[0];
+  if (status) status.textContent = file ? `Photo received: ${file.name} (${Math.ceil(file.size / 1024)} KB). Starting scanner…` : 'Camera returned without a photo. Try choosing an existing image.';
+  if (file && typeof window.scrapHandlePhoto === 'function') window.scrapHandlePhoto({ target: input });
+  else if (file && status) status.textContent += ' Scanner handler unavailable.';
+};
+
 function loadProtectedApp() {
   if (document.querySelector('script[data-protected-app]')) return;
   const script = document.createElement('script');
-  script.src = '/app.js?v=18';
+  script.src = '/app.js?v=19';
   script.dataset.protectedApp = 'true';
   script.onerror = () => {
-    gateStatus.textContent = 'Access is active, but the app failed to load. Refresh the page.';
+    const status = document.getElementById('photoHandoffStatus');
+    if (status) status.textContent = 'Scanner script could not load (access or network error).';
+    gateStatus.textContent = 'Scanner code could not load.';
   };
   document.body.appendChild(script);
 }
