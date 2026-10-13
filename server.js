@@ -1918,6 +1918,10 @@ async function identifyWithoutCloudVision(ocrText = '', localLabels = []) {
     }
   }
 
+  // Generic ImageNet labels alone cannot identify a resale product or its brand/model.
+  // Searching them can return unrelated films, websites and businesses as false products.
+  if (!usefulOcr) throw new Error('No readable product markings or barcode; visual category labels are not enough to establish an item identity.');
+
   const seedParts = [usefulOcr, ...labels].filter(Boolean);
   if (!seedParts.length) throw new Error('The device could not extract enough visual or text evidence from this photo.');
 
