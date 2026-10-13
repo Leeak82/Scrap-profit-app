@@ -1813,8 +1813,7 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
           generationConfig:{
             responseMimeType:'application/json',
             temperature:0.1,
-            maxOutputTokens:700,
-            thinkingConfig:{ thinkingLevel:'low' }
+            maxOutputTokens:1200
           }
         }),
         signal:AbortSignal.timeout(18000)
@@ -1834,7 +1833,7 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
     });
   } catch(error) {
     console.warn(`Gemini vision fallback unavailable: ${error.message}`);
-    return null;
+    throw new Error(`Gemini fallback: ${error.message}`);
   }
 }
 
@@ -2059,7 +2058,10 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
       });
     } catch (visionError) {
       // Prefer a second photo-capable model before degrading to OCR-only guesses.
-      const gemini = await identifyWithGemini(imageDataUrl, ocrText);
+      let gemini;
+      let geminiError = null;
+      try { gemini = await identifyWithGemini(imageDataUrl, ocrText); }
+      catch (error) { geminiError = error; }
       if (gemini?.itemName) {
         return res.json({
           ok: true,
@@ -2097,6 +2099,7 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
           });
         }
       }
+      if (geminiError) throw new Error(`Primary vision: ${visionError.message}; ${geminiError.message}`);
       throw visionError;
     }
   } catch (error) {
