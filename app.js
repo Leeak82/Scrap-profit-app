@@ -480,7 +480,7 @@ async function identifyPhoto() {
     const ocrPromise = detectVisibleText(prepared).catch(() => '');
     const [imageDataUrl, barcode, ocrText] = await Promise.all([
       fileToDataUrl(prepared),
-      detectBarcode(prepared),
+      timeoutValue(detectBarcode(prepared), 2500, ''),
       timeoutValue(ocrPromise, 2500, '')
     ]);
 
@@ -628,7 +628,8 @@ function handlePhoto(event) {
     </div>`;
   buildLinks();
   setScanProgress(5, 'Photo captured — starting scan');
-  identifyPhoto();
+  setIdentifyStatus('<b>Photo received.</b> Starting automatic identification now…');
+  void identifyPhoto();
 }
 
 function buildLinks() {
