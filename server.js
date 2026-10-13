@@ -1073,7 +1073,8 @@ async function groqVisionRequest(model, imageDataUrl, prompt, maxTokens = 600) {
       max_completion_tokens: maxTokens,
       reasoning_effort: 'none',
       response_format: { type: 'json_object' }
-    })
+    }),
+    signal: AbortSignal.timeout(15000)
   });
 
   const data = await response.json().catch(() => ({}));
@@ -1816,7 +1817,7 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
             maxOutputTokens:1200
           }
         }),
-        signal:AbortSignal.timeout(18000)
+        signal:AbortSignal.timeout(35000)
       }
     );
     const data=await response.json().catch(()=>({}));
@@ -1833,7 +1834,8 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
     });
   } catch(error) {
     console.warn(`Gemini vision fallback unavailable: ${error.message}`);
-    throw new Error(`Gemini fallback: ${error.message}`);
+    console.warn('Gemini failure recorded; attempting local fallback');
+    return null;
   }
 }
 
