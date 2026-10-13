@@ -1848,7 +1848,7 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
     return normalizeIdentification({
       ...parsed,
       visualConfidence:Number(parsed.confidence || 0),
-      photoVerified:Boolean(parsed.selfVerified),
+      photoVerified:Boolean(parsed.selfVerified) && Number(parsed.confidence || 0) >= 0.65 && !/unidentifiable|blank image|no (physical |visible )?(item|object)|cannot identify|unknown item/i.test(String(parsed.itemName || '')),
       verificationMethod:'gemini-photo',
       verificationReason:'Identified by Gemini image understanding as a fallback when the primary vision model was unavailable.'
     });
