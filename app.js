@@ -475,14 +475,16 @@ async function identifyPhoto() {
   setIdentifyStatus('<b>Identifying item…</b><br>Analyzing the actual photo, reading visible markings, and verifying the result against live web evidence.');
 
   try {
-    const prepared = await prepareIdentificationImage(selectedPhotoFile);
+    const prepared = await timeoutValue(prepareIdentificationImage(selectedPhotoFile), 6000, selectedPhotoFile);
     setScanProgress(25, 'Reading labels and markings');
-    const ocrPromise = detectVisibleText(prepared).catch(() => '');
+    // Android image decoders and OCR workers can hang. Never block cloud vision on them.
+    const ocrPromise = timeoutValue(detectVisibleText(prepared), 2500, '').catch(() => '');
     const [imageDataUrl, barcode, ocrText] = await Promise.all([
-      fileToDataUrl(prepared),
+      timeoutValue(fileToDataUrl(prepared), 8000, null),
       timeoutValue(detectBarcode(prepared), 2500, ''),
-      timeoutValue(ocrPromise, 2500, '')
+      ocrPromise
     ]);
+    if (!imageDataUrl) throw new Error('The browser could not read the photo. Try a smaller JPEG image.');
 
     setScanProgress(45, 'Identifying item with AI');
     let data;
@@ -977,6 +979,8 @@ if (installBtn) {
 }
 // Offline service-worker caching is intentionally disabled for subscription access control.
 window.scrapHandlePhoto = handlePhoto;
+const cameraStatus = els('photoHandoffStatus');
+if (cameraStatus) cameraStatus.textContent = 'Scanner ready. Take or upload a photo to identify it.';
 ['itemName', 'category'].forEach(id => els(id).addEventListener('input', buildLinks));
 buildLinks();
 renderInventory();
