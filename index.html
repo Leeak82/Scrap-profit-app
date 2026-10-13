@@ -92,6 +92,7 @@
       <input id="photoInput" class="fileInput" type="file" accept="image/*" capture="environment" onchange="window.scrapCameraReceived(this)" />
       <div id="photoHandoffStatus" class="action" role="status" aria-live="polite">Camera ready. Choose a photo to start scanning.</div>
       <div id="photoPreview" class="preview hidden"></div>
+      <img id="cameraPhotoVisible" alt="Your captured item" style="display:none;width:100%;max-height:420px;object-fit:contain;border:2px solid #38bdf8;border-radius:12px;margin:12px 0" />
 
       <div>
         <button id="identifyBtn" class="blue" onclick="identifyPhoto()">🔎 Identify + Price + Build Listing</button>
@@ -221,6 +222,15 @@
         return;
       }
       if (status) status.textContent = 'Photo received (' + Math.ceil(file.size / 1024) + ' KB). Loading scanner…';
+      const permanentPhoto = document.getElementById('cameraPhotoVisible');
+      if (permanentPhoto) {
+        if (permanentPhoto.dataset.objectUrl) URL.revokeObjectURL(permanentPhoto.dataset.objectUrl);
+        const photoUrl = URL.createObjectURL(file);
+        permanentPhoto.src = photoUrl;
+        permanentPhoto.dataset.objectUrl = photoUrl;
+        permanentPhoto.style.display = 'block';
+        permanentPhoto.onerror = () => { if (status) status.textContent = 'Photo could not be displayed. Try a JPEG from Gallery.'; };
+      }
       if (preview) {
         const oldImage = preview.querySelector('img');
         if (oldImage && oldImage.dataset.objectUrl) URL.revokeObjectURL(oldImage.dataset.objectUrl);
@@ -234,12 +244,12 @@
         preview.appendChild(image);
       }
       if (typeof window.scrapHandlePhoto === 'function') {
-        window.scrapHandlePhoto({target: input});
+        try { window.scrapHandlePhoto({target: input}); } catch (error) { if (status) status.textContent = 'Scanner failed to start: ' + error.message; }
       } else {
         if (status) status.textContent = 'Photo received, but scanner code is unavailable. Please sign in again or check subscription access.';
       }
     };
   </script>
-  <script src="/gate.js?v=20"></script>
+  <script src="/gate.js?v=21"></script>
 </body>
 </html>
