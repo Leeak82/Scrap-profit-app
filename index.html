@@ -248,6 +248,13 @@
       } else {
         if (status) status.textContent = 'Photo received, but scanner code is unavailable. Please sign in again or check subscription access.';
       }
+      const progress = document.getElementById('scanProgress');
+      const startText = progress?.textContent || '';
+      setTimeout(() => {
+        if (status && (!progress || progress.classList.contains('hidden') || progress.textContent === startText)) {
+          status.textContent = 'Photo displayed, but scanning has not advanced. Scanner initialization or image processing is stalled.';
+        }
+      }, 12000);
     };
   </script>
   <script src="/gate.js?v=21"></script>
