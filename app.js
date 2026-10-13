@@ -489,6 +489,7 @@ async function identifyPhoto() {
     setScanProgress(45, 'Identifying item with AI');
     let data;
     try {
+      setIdentifyStatus('<b>Photo processed.</b><br>Sending image to recognition service…');
       const response = await fetchWithTimeout('/api/identify', {
         method: 'POST',
         credentials: 'same-origin',
@@ -502,7 +503,12 @@ async function identifyPhoto() {
       data = cloudData;
     } catch (cloudError) {
       setScanProgress(60, 'Trying backup image recognition');
-      data = await fallbackIdentifyPhoto(prepared, ocrText, ocrPromise);
+      setIdentifyStatus('<b>Primary recognition failed.</b><br>' + escapeHtml(cloudError.message || 'Unknown network error') + '<br>Trying fallback recognition.', true);
+      try {
+        data = await fallbackIdentifyPhoto(prepared, ocrText, ocrPromise);
+      } catch (fallbackError) {
+        throw new Error('Primary: ' + (cloudError.message || 'unknown') + ' | Backup: ' + (fallbackError.message || 'unknown'));
+      }
     }
 
     setScanProgress(70, 'Checking identification evidence');
@@ -629,6 +635,8 @@ function handlePhoto(event) {
       Scanning automatically. Watch the progress indicator below; you can retry using the Identify button if needed.
     </div>`;
   buildLinks();
+  const handoff = els('photoHandoffStatus');
+  if (handoff) handoff.textContent = 'Scanner running. Photo accepted and processing started.';
   setScanProgress(5, 'Photo captured — starting scan');
   setIdentifyStatus('<b>Photo received.</b> Starting automatic identification now…');
   void identifyPhoto();
