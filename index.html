@@ -89,7 +89,7 @@
       <p class="hint">Take/upload a photo. The app identifies and verifies it first; you can also edit the item name and run current comps directly.</p>
 
       <label class="cameraButton" for="photoInput">📷 Take / Upload Item Photo</label>
-      <input id="photoInput" class="fileInput" type="file" accept="image/*" capture="environment" onchange="window.scrapPhotoHandoff?.(this)" />
+      <input id="photoInput" class="fileInput" type="file" accept="image/*" capture="environment" onchange="window.scrapCameraReceived(this)" />
       <div id="photoHandoffStatus" class="action" role="status" aria-live="polite">Camera ready. Choose a photo to start scanning.</div>
       <div id="photoPreview" class="preview hidden"></div>
 
@@ -210,6 +210,36 @@
   </footer>
 
   <script src="/analytics.js?v=1"></script>
-  <script src="/gate.js?v=19"></script>
+  <script>
+    // Runs independently of subscription and scanner bundles so camera errors cannot be silent.
+    window.scrapCameraReceived = function(input) {
+      const status = document.getElementById('photoHandoffStatus');
+      const preview = document.getElementById('photoPreview');
+      const file = input && input.files && input.files[0];
+      if (!file) {
+        if (status) status.textContent = 'No image returned from camera. Try uploading from Gallery.';
+        return;
+      }
+      if (status) status.textContent = 'Photo received (' + Math.ceil(file.size / 1024) + ' KB). Loading scanner…';
+      if (preview) {
+        const oldImage = preview.querySelector('img');
+        if (oldImage && oldImage.dataset.objectUrl) URL.revokeObjectURL(oldImage.dataset.objectUrl);
+        const url = URL.createObjectURL(file);
+        preview.classList.remove('hidden');
+        preview.replaceChildren();
+        const image = document.createElement('img');
+        image.src = url;
+        image.alt = 'Captured item photo';
+        image.dataset.objectUrl = url;
+        preview.appendChild(image);
+      }
+      if (typeof window.scrapHandlePhoto === 'function') {
+        window.scrapHandlePhoto({target: input});
+      } else {
+        if (status) status.textContent = 'Photo received, but scanner code is unavailable. Please sign in again or check subscription access.';
+      }
+    };
+  </script>
+  <script src="/gate.js?v=20"></script>
 </body>
 </html>
