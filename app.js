@@ -7,6 +7,7 @@ let selectedPhotoUrl = '';
 let lastResearch = null;
 let generatedListing = null;
 let lastIdentification = null;
+let scanInProgress = false;
 
 function cloudAccount() {
   const account = window.scrapAccount || {};
@@ -461,11 +462,13 @@ function setIdentifyStatus(html, warning = false) {
 }
 
 async function identifyPhoto() {
+  if (scanInProgress) return;
   if (!selectedPhotoFile) {
     alert('Take or upload a photo first.');
     return;
   }
 
+  scanInProgress = true;
   const button = els('identifyBtn');
   if (button) button.disabled = true;
   setScanProgress(10, 'Preparing camera photo');
@@ -554,6 +557,7 @@ async function identifyPhoto() {
     setScanProgress(100, 'Scan failed — retry available', false);
     setIdentifyStatus(`<b>Automatic identification could not finish.</b><br>${escapeHtml(error.message || 'Unknown error')}<br><small>Retry or enter the item name manually.</small>`, true);
   } finally {
+    scanInProgress = false;
     if (button) button.disabled = false;
   }
 }
@@ -597,6 +601,10 @@ function handlePhoto(event) {
   const file = event.target.files && event.target.files[0];
   const box = els('photoPreview');
   if (!file) return;
+  if (scanInProgress) {
+    setIdentifyStatus('<b>Scan already running.</b> Wait for it to finish before choosing another photo.', true);
+    return;
+  }
   selectedPhotoName = file.name;
   selectedPhotoFile = file;
   if (selectedPhotoUrl) URL.revokeObjectURL(selectedPhotoUrl);
@@ -616,7 +624,7 @@ function handlePhoto(event) {
     <img src="${url}" alt="Selected item photo" />
     <div class="action">
       <b>Photo loaded.</b><br>
-      Tap <b>Identify + Price + Build Listing</b>. The app analyzes the photo first, then verifies the identity before automatic pricing.
+      Scanning automatically. Watch the progress indicator below; you can retry using the Identify button if needed.
     </div>`;
   buildLinks();
   setScanProgress(5, 'Photo captured — starting scan');
