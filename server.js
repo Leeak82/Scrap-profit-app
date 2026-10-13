@@ -2035,6 +2035,12 @@ app.post('/api/identify', requireSubscription, async (req, res) => {
       }
     }
 
+    // Use the configured Gemini model first; the current Groq account rejects its vision model.
+    const primaryGemini = await identifyWithGemini(imageDataUrl, ocrText);
+    if (primaryGemini?.itemName) {
+      return res.json({ok:true,provider:'gemini-vision',model:GEMINI_VISION_MODEL,barcode:barcode || primaryGemini.upc || '',identification:primaryGemini});
+    }
+
     try {
       const groqResult = await identifyWithGroq(imageDataUrl, barcode, ocrText);
       let identification;
