@@ -191,7 +191,7 @@ window.scrapPhotoHandoff = input => {
 function loadProtectedApp() {
   if (document.querySelector('script[data-protected-app]')) return;
   const script = document.createElement('script');
-  script.src = '/app.js?v=19';
+  script.src = '/app.js?v=22';
   script.dataset.protectedApp = 'true';
   script.onerror = () => {
     const status = document.getElementById('photoHandoffStatus');
