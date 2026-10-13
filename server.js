@@ -1049,8 +1049,28 @@ async function searchUpcItemByText(text) {
   });
 }
 
-function groqVisionCandidates() {
-  return [...new Set([GROQ_VISION_MODEL, ...GROQ_VISION_FALLBACKS].filter(Boolean))];
+let discoveredGroqVisionModels = [];
+let groqModelDiscoveryAt = 0;
+async function groqVisionCandidates() {
+  if (!GROQ_API_KEY) return [];
+  if (Date.now() - groqModelDiscoveryAt > 15 * 60 * 1000) {
+    groqModelDiscoveryAt = Date.now();
+    try {
+      const response = await fetch('https://api.groq.com/openai/v1/models', {
+        headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!response.ok) throw new Error(`Model discovery HTTP ${response.status}`);
+      const data = await response.json();
+      discoveredGroqVisionModels = (data.data || [])
+        .filter(model => model.active !== false && /vision|llama-4|llama4|pixtral|vl[-/]/i.test(model.id || ''))
+        .map(model => model.id);
+      console.log(`Groq model discovery: ${discoveredGroqVisionModels.length} vision candidates`);
+    } catch (error) {
+      console.warn(`Groq model discovery unavailable: ${error.message}`);
+    }
+  }
+  return [...new Set([...discoveredGroqVisionModels, GROQ_VISION_MODEL, ...GROQ_VISION_FALLBACKS].filter(Boolean))];
 }
 
 async function groqVisionRequest(model, imageDataUrl, prompt, maxTokens = 600) {
@@ -1109,7 +1129,7 @@ async function identifyWithGroq(imageDataUrl, barcode = '', ocrText = '') {
   ].filter(Boolean).join('\n');
 
   const errors = [];
-  for (const model of groqVisionCandidates()) {
+  for (const model of await groqVisionCandidates()) {
     try {
       const data = await groqVisionRequest(model, imageDataUrl, prompt, 600);
       const content = data?.choices?.[0]?.message?.content;
