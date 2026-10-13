@@ -253,17 +253,39 @@ async function fallbackIdentifyPhoto(file, initialOcr = '', ongoingOcrPromise = 
     ''
   );
 
-  const response = await fetch('/api/identify/fallback', {
+  const response = await fetchWithTimeout('/api/identify/fallback', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ imageDataUrl, ocrText: deeperOcr || initialOcr || '' })
-  });
+  }, 45000);
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.ok) {
     throw new Error(data.error || 'Server fallback could not identify this item');
   }
   return data;
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 45000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('The scanner request timed out. Please retry.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function setScanProgress(percent, label, active = true) {
+  const node = els('scanProgress');
+  if (!node) return;
+  node.classList.remove('hidden');
+  node.setAttribute('role', 'status');
+  node.setAttribute('aria-live', 'polite');
+  node.innerHTML = '<b>' + escapeHtml(label) + '</b><div style="height:10px;background:#233443;border-radius:8px;overflow:hidden;margin-top:10px"><div style="height:100%;width:' + Math.max(0, Math.min(100, percent)) + '%;background:#4ade80;transition:width .3s"></div></div><small>' + (active ? 'Working — please wait. Progress shows workflow stages, not elapsed time.' : 'Scan finished.') + '</small>';
 }
 
 function timeoutValue(promise, ms, fallback = '') {
@@ -348,9 +370,10 @@ async function autoResearchItem(identified) {
     box.innerHTML = '<b>Researching current resale market…</b><br>Checking live web sources and building the listing.';
   }
 
+  setScanProgress(80, 'Researching resale prices and preparing listing');
   const itemName = String(identified.searchQuery || identified.itemName || itemNameValue()).trim();
   try {
-    const response = await fetch('/api/research', {
+    const response = await fetchWithTimeout('/api/research', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -360,7 +383,7 @@ async function autoResearchItem(identified) {
         condition: conditionText(),
         visibleText: identified.visibleText || []
       })
-    });
+    }, 45000);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.ok) throw new Error(data.error || `Market research failed (${response.status})`);
 
@@ -378,6 +401,7 @@ async function autoResearchItem(identified) {
       description: lastResearch.description || ''
     };
 
+    setScanProgress(100, 'Listing and price research complete', false);
     renderResearchStatus(lastResearch);
     analyze();
     window.scrapAnalytics?.track('market_research_completed', {
@@ -388,6 +412,7 @@ async function autoResearchItem(identified) {
       box.className = 'action warningBox';
       box.innerHTML = `<b>Live market research could not finish.</b><br>${escapeHtml(friendlyWorkflowError(error.message))}<br><small>The item name remains editable, and you can retry Check Current Comps without re-uploading the photo.</small>`;
     }
+    setScanProgress(100, 'Research unavailable — manual comps available', false);
     analyze();
   }
 }
@@ -443,10 +468,12 @@ async function identifyPhoto() {
 
   const button = els('identifyBtn');
   if (button) button.disabled = true;
+  setScanProgress(10, 'Preparing camera photo');
   setIdentifyStatus('<b>Identifying item…</b><br>Analyzing the actual photo, reading visible markings, and verifying the result against live web evidence.');
 
   try {
     const prepared = await prepareIdentificationImage(selectedPhotoFile);
+    setScanProgress(25, 'Reading labels and markings');
     const ocrPromise = detectVisibleText(prepared).catch(() => '');
     const [imageDataUrl, barcode, ocrText] = await Promise.all([
       fileToDataUrl(prepared),
@@ -454,23 +481,26 @@ async function identifyPhoto() {
       timeoutValue(ocrPromise, 2500, '')
     ]);
 
+    setScanProgress(45, 'Identifying item with AI');
     let data;
     try {
-      const response = await fetch('/api/identify', {
+      const response = await fetchWithTimeout('/api/identify', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ imageDataUrl, barcode, ocrText })
-      });
+      }, 45000);
       const cloudData = await response.json().catch(() => ({}));
       if (!response.ok || !cloudData.ok) {
         throw new Error(cloudData.error || `Identification failed (${response.status})`);
       }
       data = cloudData;
     } catch (cloudError) {
+      setScanProgress(60, 'Trying backup image recognition');
       data = await fallbackIdentifyPhoto(prepared, ocrText, ocrPromise);
     }
 
+    setScanProgress(70, 'Checking identification evidence');
     const identified = data.identification || {};
     lastIdentification = identified;
     const name = String(identified.searchQuery || identified.itemName || '').trim();
@@ -511,6 +541,7 @@ async function identifyPhoto() {
         els('researchStatus').className = 'action warningBox';
         els('researchStatus').innerHTML = '<b>Automatic pricing paused.</b><br>Correct or accept the item name, then tap <b>Check Current Comps</b> to research that exact name.';
       }
+      setScanProgress(100, 'Identification needs manual confirmation', false);
       return;
     }
 
@@ -520,7 +551,8 @@ async function identifyPhoto() {
     );
     await autoResearchItem(identified);
   } catch (error) {
-    setIdentifyStatus(`<b>Automatic identification could not finish.</b><br>${escapeHtml(friendlyWorkflowError(error.message))}`, true);
+    setScanProgress(100, 'Scan failed — retry available', false);
+    setIdentifyStatus(`<b>Automatic identification could not finish.</b><br>${escapeHtml(error.message || 'Unknown error')}<br><small>Retry or enter the item name manually.</small>`, true);
   } finally {
     if (button) button.disabled = false;
   }
@@ -587,6 +619,8 @@ function handlePhoto(event) {
       Tap <b>Identify + Price + Build Listing</b>. The app analyzes the photo first, then verifies the identity before automatic pricing.
     </div>`;
   buildLinks();
+  setScanProgress(5, 'Photo captured — starting scan');
+  identifyPhoto();
 }
 
 function buildLinks() {
