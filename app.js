@@ -259,7 +259,7 @@ async function fallbackIdentifyPhoto(file, initialOcr = '', ongoingOcrPromise = 
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ imageDataUrl, ocrText: deeperOcr || initialOcr || '' })
-  }, 45000);
+  }, 65000);
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.ok) {
     throw new Error(data.error || 'Server fallback could not identify this item');
@@ -495,7 +495,7 @@ async function identifyPhoto() {
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ imageDataUrl, barcode, ocrText })
-      }, 45000);
+      }, 85000);
       const cloudData = await response.json().catch(() => ({}));
       if (!response.ok || !cloudData.ok) {
         throw new Error(cloudData.error || `Identification failed (${response.status})`);
