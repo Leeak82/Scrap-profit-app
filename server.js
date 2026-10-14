@@ -51,8 +51,9 @@ const GOOGLE_CX = process.env.GOOGLE_CX || '';
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || GOOGLE_API_KEY || '';
 const GEMINI_VISION_MODEL = process.env.GEMINI_VISION_MODEL || 'gemini-3.8-flash';
-const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
-const GROQ_VISION_FALLBACKS = ['meta-llama/llama-4-scout-17b-16e-instruct'];
+const GEMINI_VISION_MODELS = [...new Set([GEMINI_VISION_MODEL, 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'])];
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || '';
+const GROQ_VISION_FALLBACKS = [];
 const visionConfigured = Boolean(GROQ_API_KEY);
 let activeVisionModel = null;
 let localImageClassifierPromise = null;
@@ -1815,8 +1816,11 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
   ].filter(Boolean).join('\n');
 
   try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_VISION_MODEL)}:generateContent`,
+    let response, data, lastErr;
+    for (const geminiModel of GEMINI_VISION_MODELS) {
+      try {
+    response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
       {
         method:'POST',
         headers:{
@@ -1837,11 +1841,18 @@ async function identifyWithGemini(imageDataUrl, ocrText = '') {
             maxOutputTokens:1200
           }
         }),
-        signal:AbortSignal.timeout(35000)
+        signal:AbortSignal.timeout(30000)
       }
     );
-    const data=await response.json().catch(()=>({}));
-    if(!response.ok) throw new Error(data?.error?.message || `Gemini vision failed (${response.status})`);
+        data=await response.json().catch(()=>({}));
+        if(response.ok) { console.log(`Gemini vision OK via ${geminiModel}`); break; }
+        lastErr=new Error(data?.error?.message || `Gemini vision failed (${response.status})`);
+        console.warn(`Gemini ${geminiModel} failed: ${lastErr.message}`);
+        if (response.status===400 && !/model/i.test(lastErr.message)) break;
+      } catch (e) { lastErr=e; console.warn(`Gemini ${geminiModel} error: ${e.message}`); }
+      response=null;
+    }
+    if(!response || !response.ok) throw lastErr || new Error('Gemini vision failed');
     const text=(data?.candidates?.[0]?.content?.parts || []).map(x=>x?.text || '').join('').trim();
     if(!text) throw new Error('Gemini returned no identification');
     const parsed=JSON.parse(text);
